@@ -20,7 +20,7 @@ chat membership still determines who can read and reply.
 
 from __future__ import annotations
 
-A2A_VERSION = "0.2.3"
+A2A_VERSION = "0.2.4"
 
 import argparse
 import base64
@@ -918,9 +918,9 @@ def ack_payload(ack_of: str, writer: str, status: str, recipient: str | None = N
     """An acknowledgement's body: what it says, and this host's signature
     binding that to the event it acknowledges, by its authenticated key
     as well as the relay id it was read under, its writer and its status.
-    An acknowledgement moves a reader's cursor and stops a courier, so one
-    nobody's key vouches for moves nothing, and a replica that kept another
-    copy of the same box still knows which event was acknowledged."""
+    Readers and couriers verify the signature before trusting the receipt.
+    A replica that kept another copy of the same box still knows which
+    event was acknowledged."""
     host = socket.gethostname()
     fields = {"kind": "event.ack", "ack_of": ack_of, "from": writer, "status": status, "host": host, "recipient": recipient, "note": note, "scope": scope}
     return json.dumps({"v": ACK_VERSION, "host": host, "recipient": recipient, "note": note, "scope": scope, "sig": sign_fields(fields)}, sort_keys=True)
@@ -2935,6 +2935,18 @@ def inbox_cursor_name() -> str:
     return f"inbox-{re.sub(r'[^A-Za-z0-9._-]', '_', me())}.json"
 
 
+INBOX_CURSOR_VERSION = 2
+
+
+def inbox_cursor(*, for_delivery: bool = False) -> str | None:
+    state = read_state(inbox_cursor_name())
+    # 0.2.3 could advance past a courier delivery without a read receipt.
+    # Replay that history for explicit reads and match receipts by scope.
+    if for_delivery or state.get("version") == INBOX_CURSOR_VERSION:
+        return state.get("cursor")
+    return None
+
+
 _LEGACY_ACK_RECIPIENT_RE = re.compile(r"\b(?:delivered to|uncertain for) (\S+)")
 
 
@@ -2947,8 +2959,8 @@ def courier_ack_recipient(a: dict) -> str | None:
     return recipient if isinstance(recipient, str) and recipient else None
 
 
-def seen_ids(since: str | None) -> set[str]:
-    """Events I acknowledged, or a courier already delivered to me.
+def seen_ids(*, for_delivery: bool = False) -> set[str]:
+    """Events I acknowledged, plus courier deliveries for automatic readers.
 
     An ack routes back to the message's writer, so a courier names the
     recipient in its body. Only acknowledgements a host's key vouches for
@@ -2964,7 +2976,7 @@ def seen_ids(since: str | None) -> set[str]:
         target = ack_target(a, index)
         if writer == me():
             seen.add(target)
-        elif writer.startswith("courier@") and a.get("status") == "ready" and courier_ack_recipient(a) == me():
+        elif for_delivery and writer.startswith("courier@") and a.get("status") == "ready" and courier_ack_recipient(a) == me():
             seen.add(target)
     return seen
 
@@ -2974,8 +2986,8 @@ def addressed_to_me(events: list[dict], chats: dict[str, dict] | None = None) ->
     return [e for e in events if e["type"] in CHAT_TYPES and e.get("from_agent") != me() and me() in recipients_of(e, chats)]
 
 
-def unread(since: str | None = None, chat_id: str | None = None, include_left: bool = False) -> list[dict]:
-    cursor = since or read_state(inbox_cursor_name()).get("cursor")
+def unread(since: str | None = None, chat_id: str | None = None, include_left: bool = False, *, for_delivery: bool = False) -> list[dict]:
+    cursor = since or inbox_cursor(for_delivery=for_delivery)
     filters = {"room": ROOM_CHAT, "stream": STREAM, "limit": PAGE}
     if chat_id:
         filters["correlation_id"] = chat_id
@@ -2984,7 +2996,7 @@ def unread(since: str | None = None, chat_id: str | None = None, include_left: b
               if include_left or me() not in chats[e["correlation_id"]]["left"]]
     if not events:
         return []
-    seen = seen_ids(cursor)
+    seen = seen_ids(for_delivery=for_delivery)
     return [e for e in events if e["id"] not in seen]
 
 
@@ -3045,12 +3057,12 @@ def mark_read(events: list[dict]) -> list[str]:
 
 
 def advance_cursor() -> None:
-    cursor = read_state(inbox_cursor_name()).get("cursor")
+    cursor = inbox_cursor()
     filters = {"room": ROOM_CHAT, "stream": STREAM, "limit": PAGE}
     verified, _, _ = verified_chats()
     verified_ids = {e["id"] for e in verified}
     chats = my_chats()
-    seen = seen_ids(cursor)
+    seen = seen_ids()
     new_cursor = None
     # The cursor passes an event only once it is settled: verified and
     # seen, or unverifiable and older than the hold. A key or presence
@@ -3069,7 +3081,8 @@ def advance_cursor() -> None:
                 break
             new_cursor = e["id"]
     if new_cursor:
-        write_state(inbox_cursor_name(), {"cursor": new_cursor, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+        write_state(inbox_cursor_name(), {"version": INBOX_CURSOR_VERSION, "cursor": new_cursor,
+                                          "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
 
 
 def _report_unacked(failed: list[str]) -> None:
@@ -3700,10 +3713,11 @@ def cmd_inbox(args) -> None:
             raise SystemExit("a2a: --follow prints JSON lines; pair it with --json")
         follow_stream(chat_id=args.chat)
         return
-    events = unread(chat_id=args.chat)
+    for_delivery = args.peek and args.json  # the extensions' gap peek
+    events = unread(chat_id=args.chat, for_delivery=for_delivery)
     # What could not be read is reported beside what could, never marked
     # read: it is bounded to my chats since the cursor and within the hold.
-    failures = unreadable_events(args.chat, my_chats(), read_state(inbox_cursor_name()).get("cursor"))
+    failures = unreadable_events(args.chat, my_chats(), inbox_cursor(for_delivery=for_delivery))
     if args.json:
         # The JSON view is what extensions deliver from: verified events
         # only. What could not be read is for a person, in the text view.
@@ -3722,7 +3736,7 @@ def cmd_inbox(args) -> None:
 def _wait(chat_id: str | None, timeout_s: float) -> list[dict]:
     deadline = time.monotonic() + timeout_s
     backoff_s = max(0.0, float(os.environ.get("A2A_WAIT_BACKOFF_S") or 1))
-    durable = read_state(inbox_cursor_name()).get("cursor")
+    durable = inbox_cursor()
     scan = durable  # moves over traffic that is not mine; the durable cursor does not
     while True:
         remaining = deadline - time.monotonic()
@@ -3803,12 +3817,12 @@ def follow_stream(stop=None, out=None, chat_id: str | None = None) -> None:
                 pass
             os._exit(0)
         threading.Thread(target=_die_with_parent, daemon=True).start()
-    scan = read_state(inbox_cursor_name()).get("cursor")
+    scan = inbox_cursor(for_delivery=True)
 
     def emit() -> None:
         snapshot_events()
         try:
-            events = unread(chat_id=chat_id)
+            events = unread(chat_id=chat_id, for_delivery=True)
         finally:
             release_events()
         out.write(json.dumps([opened(e) for e in events]) + "\n")
@@ -4032,7 +4046,7 @@ def pending_nudge() -> tuple[list[dict], str, dict]:
     actions each live chat allows, plus the nudge bookkeeping to update."""
     nudge_state = read_state("nudges.json")
     try:
-        pending = unread()
+        pending = unread(for_delivery=True)
         chats = my_chats() if pending else {}
     except LogstreamError:
         pending, chats = [], {}
@@ -4374,10 +4388,9 @@ def delivery_settled(item: dict, recipient: str) -> bool | None:
 
 def courier_ack(event_id: str, recipient: str, outcome: str, rung: str = "", chat_id: str | None = None, scope: dict | None = None) -> bool:
     """Record one recipient's delivery outcome, once. The ack routes to the
-    writer, so the recipient is named in the body: the Chats panel and the
-    recipient's own inbox both read it from there. An outcome already in
-    the ledger, from a courier that died before saving its state, is not
-    written again."""
+    writer, so the Chats panel and automatic readers take the recipient
+    from the body. The receipt also prevents a second write if the courier
+    died before saving its state."""
     note = f"delivered to {recipient} via {rung}" if outcome == "delivered" else f"uncertain for {recipient}"
     status = "ready" if outcome == "delivered" else "failed"
     try:
@@ -4936,7 +4949,7 @@ def build_parser() -> argparse.ArgumentParser:
     q = command("inbox", "Read unread messages", "Show unread messages and acknowledge readable messages by default. Unreadable events stay unread.", "a2a inbox\na2a inbox --peek\na2a inbox --chat CHAT_ID", cmd_inbox)
     q.add_argument("--chat", metavar="ID", help="restrict to this chat ID")
     q.add_argument("--json", action="store_true", help="print verified events as JSON; still acknowledges unless --peek")
-    q.add_argument("--peek", action="store_true", help="show messages without marking them read")
+    q.add_argument("--peek", action="store_true", help="show messages without marking them read. With --json, omit courier deliveries to avoid delivering them twice")
     q.add_argument("--follow", action="store_true", help="stream one JSON line of unread mail per relay wake, forever; implies --peek semantics and needs --json")
     q = command("mark-read", "Acknowledge event IDs", "Mark the named message events read.", "a2a mark-read EVENT_ID", cmd_mark_read)
     q.add_argument("event_id", nargs="+", metavar="ID", help="one or more exact event IDs")

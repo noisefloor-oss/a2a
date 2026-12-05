@@ -1865,9 +1865,9 @@ class A2ATest(A2ACase):
         self.assertEqual(acks, ["delivered to bob via tmux", "uncertain for carol"])
         self.assertEqual(state["pending"], {})
         with self.as_agent("bob"):
-            self.assertEqual(a2a.unread(), [], "delivered counts as seen for bob")
+            self.assertEqual(a2a.unread(for_delivery=True), [], "bob's delivery is settled")
         with self.as_agent("carol"):
-            self.assertEqual(len(a2a.unread()), 1, "uncertain does not count as seen for carol")
+            self.assertEqual(len(a2a.unread(for_delivery=True)), 1, "carol's uncertain delivery stays visible")
 
     def test_every_other_member_can_leave_without_ending_the_openers_chat(self):
         self.online("alice", "bob", "carol", "dave")
@@ -2759,6 +2759,54 @@ class A2ATest(A2ACase):
         self.run_cli("bob", "chat", "alice", "answer")
         self.assertIn("no unread", self.run_cli("bob", "inbox"))
 
+    def test_explicit_inbox_and_wait_recover_courier_receipts_past_an_old_cursor(self):
+        self.online("alice", "bob", "carol")
+        self.run_cli("alice", "chat", "bob", "already read")
+        self.run_cli("bob", "inbox")
+        original = read_cursor(self)
+        self.run_cli("alice", "chat", "bob", "first accepted message")
+        self.run_cli("alice", "chat", "bob", "second accepted message")
+        self.run_cli("carol", "chat", "bob", "third accepted message")
+        first, second, third = [e for e in self.ls.events
+                                if e["type"] in ("chat.invite", "chat.message")][-3:]
+        with mock.patch.object(a2a, "deliver", return_value="codex") as deliver, mock.patch.object(a2a, "_age", return_value=1):
+            a2a.courier_once({}, "hostA", verbose=False)
+            self.assertEqual([call.args[0]["id"] for call in deliver.call_args_list],
+                             [first["id"], second["id"], third["id"]])
+            deliver.reset_mock()
+            a2a.courier_once({}, "hostA", verbose=False)
+            deliver.assert_not_called()
+
+        with self.as_agent("bob"):
+            a2a.advance_cursor()
+            self.assertEqual(read_cursor(self), original)
+            # 0.2.3 advanced this position using the courier's receipts.
+            a2a.write_state(a2a.inbox_cursor_name(), {"cursor": second["id"], "at": second["created_at"]})
+
+        self.assertEqual(json.loads(self.run_cli("bob", "inbox", "--peek", "--json")), [])
+        with mock.patch.dict(os.environ, {"A2A_FOLLOW_MAX_WAKES": "1"}):
+            self.assertEqual(json.loads(self.run_cli("bob", "inbox", "--follow", "--json")), [])
+        with mock.patch.object(sys, "stdin", io.StringIO("{}")):
+            self.assertEqual(self.run_cli("bob", "hook", "stop", "--harness", "claude"), "")
+
+        peek = self.run_cli("bob", "inbox", "--peek")
+        for body in ("first accepted message", "second accepted message", "third accepted message"):
+            self.assertIn(body, peek)
+        self.assertNotIn("already read", peek)
+        self.assertEqual(read_cursor(self), second["id"], "peek leaves the old cursor on disk")
+
+        out = self.run_cli("bob", "wait", "--chat", first["correlation_id"], "--timeout", "1")
+        self.assertIn("first accepted message", out)
+        self.assertIn("second accepted message", out)
+        self.assertNotIn("third accepted message", out)
+        self.assertEqual(read_cursor(self), second["id"])
+        self.assertIn("third accepted message", self.run_cli("bob", "inbox"))
+        self.assertEqual(read_cursor(self), third["id"])
+        self.assertIn("no unread messages", self.run_cli("bob", "inbox"))
+        reads = [a2a.metadata_of(e)["ack_of"] for e in self.ls.events
+                 if e["type"] == "event.ack" and e["from_agent"] == "bob"]
+        self.assertEqual(reads, [original, first["id"], second["id"], third["id"]])
+
     def test_mark_read_reports_failure_and_keeps_the_cursor_behind_it(self):
         self.online("alice", "bob")
         self.run_cli("alice", "chat", "bob", "one")
@@ -2807,20 +2855,20 @@ class A2ATest(A2ACase):
         self.run_cli("bob", "mark-read", two["id"])
         self.assertEqual(read_cursor(self), three["id"])
 
-    def test_courier_delivery_counts_as_seen(self):
+    def test_courier_delivery_counts_as_seen_for_automatic_readers(self):
         self.online("alice", "bob")
         self.run_cli("alice", "chat", "bob", "one")
         invite = next(e for e in self.ls.events if e["type"] == "chat.invite")
         self.ls.call("mempalace_event_ack", {"event_id": invite["id"], "from_agent": "courier@hostA", "status": "ready", "body": a2a.ack_payload(invite["id"], "courier@hostA", "ready", "bob", "delivered to bob via tmux", scope=a2a.scope_of(invite))})
         with self.as_agent("bob"):
-            self.assertEqual(a2a.unread(), [])
+            self.assertEqual(a2a.unread(for_delivery=True), [])
         # An acknowledgement nobody's key vouches for counts for nothing:
         # the same claim, unsigned, for a second invite leaves it unread.
         self.run_cli("alice", "chat", "bob", "two")
         second = [e for e in self.ls.events if e["type"] in ("chat.invite", "chat.message")][-1]
         self.ls.call("mempalace_event_ack", {"event_id": second["id"], "from_agent": "courier@hostA", "status": "ready", "body": "delivered to bob via tmux"})
         with self.as_agent("bob"):
-            self.assertEqual([e["id"] for e in a2a.unread()], [second["id"]])
+            self.assertEqual([e["id"] for e in a2a.unread(for_delivery=True)], [second["id"]])
 
     def test_stop_hook_nudges_once_for_undelivered_mail(self):
         self.online("alice", "bob")
@@ -5624,14 +5672,14 @@ class SealedAuthorityTest(A2ACase):
             row = next(r for r in a2a.ledger("alice")["chats"][0]["rows"] if r["id"] == invite["id"])
         self.assertEqual(row["to"], {"bob": "sent"})
         with self.as_agent("bob"):
-            self.assertEqual([e["id"] for e in a2a.unread()], [invite["id"]])
+            self.assertEqual([e["id"] for e in a2a.unread(for_delivery=True)], [invite["id"]])
         # This host's own courier, naming its own agent, counts.
         self.ls.call("mempalace_event_ack", {"event_id": invite["id"], "from_agent": "courier@hostA", "status": "ready", "body": a2a.ack_payload(invite["id"], "courier@hostA", "ready", "bob", "delivered to bob via tmux", scope=a2a.scope_of(invite))})
         with self.as_agent("alice"):
             row = next(r for r in a2a.ledger("alice")["chats"][0]["rows"] if r["id"] == invite["id"])
         self.assertEqual(row["to"], {"bob": "delivered"})
         with self.as_agent("bob"):
-            self.assertEqual(a2a.unread(), [])
+            self.assertEqual(a2a.unread(for_delivery=True), [])
 
     def hide(self, keep):
         """Take events off the relay for a while, as if they had not
@@ -5688,7 +5736,7 @@ class SealedAuthorityTest(A2ACase):
                 self.assertEqual(delivered, [invite["id"]])
                 self.assertNotIn(invite["id"], state["held"])
                 with self.as_agent("alice"):
-                    self.assertEqual(a2a.unread(), [], "delivered, so seen")
+                    self.assertEqual(a2a.unread(for_delivery=True), [], "automatic delivery is already settled")
                 # Reset for the next case: the courier's ack is a delivery.
                 self.ls.events[:] = [e for e in self.ls.events if e["type"] != "event.ack"]
                 a2a.write_state(a2a.inbox_cursor_name(), {})
@@ -6702,7 +6750,7 @@ class SealedAuthorityTest(A2ACase):
             foreign = a2a.append("chat.invite", a2a.ROOM_CHAT, to="bob", correlation_id=other, body=base64.b64encode(ct).decode(), status="open",
                                  metadata={"members": ["mallory", "bob"], "host": "hostC", "lifecycle": "hosted", "enc": {"v": 1, "alg": "nacl-box", "eid": eid, "to": fp_a, "from": fp_c, "nonce": base64.b64encode(nonce).decode()}})
         with self.as_agent("bob"):
-            seen = a2a.seen_ids(None)
+            seen = a2a.seen_ids()
             self.assertIn(invite["id"], seen)
             self.assertNotIn(foreign["id"], seen)
             self.assertEqual([e["id"] for e in a2a.unread()], [foreign["id"]], "the foreign invitation is unread; the local one is read")
@@ -7073,8 +7121,8 @@ class SealedAuthorityTest(A2ACase):
         """A courier state from the keys release holds outcomes without a
         scope: a delivery observed, an uncertain paste, one in flight. On
         the upgraded courier each is acknowledged under the box's identity
-        read from the fold, so the ledger says delivered or uncertain and
-        bob's inbox counts the delivered one as seen."""
+        read from the fold. The ledger shows each outcome, and automatic
+        readers suppress the delivery to Bob."""
         self.online("alice", "bob", "carol", "dave")
         cid = "chat-old"
         invite = self.append_chat("alice", "chat.invite", cid, body="from the keys release", metadata={"members": ["alice", "bob", "carol", "dave"], "host": "hostA"})
@@ -7093,7 +7141,7 @@ class SealedAuthorityTest(A2ACase):
             row = a2a.ledger("alice")["chats"][0]["rows"][0]
         self.assertEqual(row["to"], {"bob": "delivered", "carol": "uncertain", "dave": "uncertain"})
         with self.as_agent("bob"):
-            self.assertEqual(a2a.unread(), [], "delivered to bob, so seen")
+            self.assertEqual(a2a.unread(for_delivery=True), [], "bob's delivery is settled")
         with self.as_agent("carol"):
             self.assertEqual([e["id"] for e in a2a.unread()], [invite["id"]])
 
@@ -7452,7 +7500,7 @@ class Presentation(unittest.TestCase):
             env = {"PATH": os.defpath, "HOME": root, "A2A_STATE_DIR": root + "/state", "A2A_MCP_URL": "http://127.0.0.1:1/mcp"}
             result = subprocess.run([sys.executable, a2a.__file__, "--version"], env=env, capture_output=True, text=True, timeout=5)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(result.stdout, "a2a 0.2.3\n")
+            self.assertEqual(result.stdout, "a2a 0.2.4\n")
             self.assertEqual(result.stderr, "")
             self.assertEqual(list(Path(root).iterdir()), [])
 
