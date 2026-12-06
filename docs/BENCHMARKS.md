@@ -28,6 +28,7 @@ client's history was found reactively, in production:
 | --- | --- |
 | `presence-cold@N`, `ledger-cold@N`, `index@N` (N = 1k, 5k, 20k) | cold read cost at palace scales past today's ~17k-event rooms |
 | `presence-warm@N` | the incremental reread: a second read must issue a handful of pages, not the room again (PR #1257's class) |
+| `observations-cold@4000` | with relay listing, verification and body opening stubbed, cold first-observation admission stays bounded and persists through one merge, not thousands of whole-map rewrites |
 | `presence-cold@[3.8-refuses-order]` | a relay that rejects `order=asc` (MemPalace 3.8.0's shape) still reads within budget via the fallback |
 | `presence-cold@[3.10-ignores-order]` | a relay that accepts `order=asc` and lists newest-first anyway is **refused loudly**, never folded |
 | `courier-idle-scan` | an idle courier scan writes at most one heartbeat (PR #1193's class) |
@@ -38,15 +39,18 @@ count is deterministic — budgets for it are tight. Time budgets carry
 headroom (a breach means an order-of-magnitude regression, not scheduler
 noise) and were set from measured baselines:
 
-| Scenario | Baseline (measured on this repo's CI runner class) | Budget |
+| Scenario | Measured baseline | Budget |
 | --- | --- | --- |
 | `presence-cold@1000` / `@5000` / `@20000` | 0.008 s / 0.08 s / 0.56 s | 4 / 12 / 45 s |
-| `ledger-cold@1000` | 0.028 s | 4 s |
-| `index@1000` | 0.024 s | 4 s |
+| `ledger-cold@1000` | 0.133 s | 4 s |
+| `index@1000` | 0.039 s | 4 s |
 
-(Baselines are from the suite's first full CI run — the self-hosted Linux
-ARM64 runner, run 40255515074, 2026-10-26, all 16 scenarios passing;
-`--json` emits each run's own measurements for every scheduled run.)
+(Presence baselines are from the suite's first full CI run — the self-hosted
+Linux ARM64 runner, run 40255515074, 2026-10-26, all 16 scenarios passing.
+The ledger and index baselines come from a full local run with 25 exported
+member chats at N = 1000 after the fixture correction; the previous figures
+measured empty folds. `--json` emits each run's own measurements for every
+scheduled run.)
 
 ## Running
 

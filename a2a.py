@@ -20,11 +20,12 @@ chat membership still determines who can read and reply.
 
 from __future__ import annotations
 
-A2A_VERSION = "0.2.4"
+A2A_VERSION = "0.2.5"
 
 import argparse
 import base64
 import calendar
+import contextlib
 import hashlib
 import fcntl
 import json
@@ -72,6 +73,162 @@ CLOSE_TIMEOUT_S = 10 * 60
 WAKE_BODY_CHARS = 400
 COURIER_RETRY_S = 60
 HOLD_S = 24 * 3600  # how long an event that cannot be verified yet is kept for its dependencies to arrive
+HOLD_OBSERVATIONS_MAX = 4000
+_FIRST_SEEN_UNVERIFIED: dict[str, float] | None = None
+_OBSERVATION_LOCAL = threading.local()
+
+
+def _read_first_seen_unverified() -> dict[str, float]:
+    stored = read_state("first-seen-unverified.json")
+    observed = stored.get("observed", stored)
+    if not isinstance(observed, dict):
+        return {}
+    return {
+        key: value for key, value in observed.items()
+        if isinstance(key, str) and "|" in key and isinstance(value, (int, float)) and not isinstance(value, bool)
+    }
+
+
+def _first_seen_unverified() -> dict[str, float]:
+    global _FIRST_SEEN_UNVERIFIED
+    if _FIRST_SEEN_UNVERIFIED is None:
+        _FIRST_SEEN_UNVERIFIED = _read_first_seen_unverified()
+    return _FIRST_SEEN_UNVERIFIED
+
+
+def _observation_key(event: dict) -> str:
+    event_id = event.get("id")
+    key = event_id if isinstance(event_id, str) and event_id else hashlib.sha256(_canonical(event)).hexdigest()
+    return f"{me()}|{key}"
+
+
+def _hold_expired(event: dict) -> bool:
+    """Whether an unverified event has exhausted its local observation hold.
+
+    The relay timestamp describes the event, not when this replica first saw
+    it. Keeping that first sighting prevents a late replication with an old
+    or missing created_at from passing the cursor before its dependencies.
+    The bounded record persists across one-shot commands and is cached within
+    each process, with one locked read-merge-write per observation scan.
+    The durable observation cursor, not an unbounded tombstone history,
+    prevents expired events from starting another hold on a later scan.
+    """
+    global _FIRST_SEEN_UNVERIFIED
+    in_transition = getattr(_OBSERVATION_LOCAL, "active", False)
+    observed = _OBSERVATION_LOCAL.observed if in_transition else _first_seen_unverified()
+    now = time.time()
+    key = _observation_key(event)
+    first = observed.get(key)
+    if first is not None:
+        return now - first >= HOLD_S
+    if in_transition:
+        if _OBSERVATION_LOCAL.owner_count >= HOLD_OBSERVATIONS_MAX:
+            return False
+        observed[key] = now
+        _OBSERVATION_LOCAL.observed = observed
+        _OBSERVATION_LOCAL.owner_count += 1
+        _FIRST_SEEN_UNVERIFIED = observed
+        return False
+    prefix = f"{me()}|"
+    if sum(key.startswith(prefix) for key in observed) >= HOLD_OBSERVATIONS_MAX:
+        _reclaim_observations()
+
+    # A new observation is merged under the same lock that protects the
+    # atomic rename. Another process may have observed this event earlier or
+    # filled the map since this process loaded it.
+    with open(_state_path("first-seen-unverified.lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        observed = _read_first_seen_unverified()
+        first = observed.get(key)
+        if first is not None:
+            _FIRST_SEEN_UNVERIFIED = observed
+            return now - first >= HOLD_S
+        if sum(key.startswith(prefix) for key in observed) >= HOLD_OBSERVATIONS_MAX:
+            _FIRST_SEEN_UNVERIFIED = observed
+            return False
+        observed[key] = now
+        write_state("first-seen-unverified.json", {"observed": observed})
+        _FIRST_SEEN_UNVERIFIED = observed
+        fcntl.flock(lock, fcntl.LOCK_UN)
+    return False
+
+
+def _settle_observation(event: dict, *, inbox: bool = False) -> None:
+    """Settle an event before releasing its observation slot.
+
+    Observation reclamation advances only its own cursor. Inbox advancement
+    separately checks that every earlier message is read or expired.
+    """
+    global _FIRST_SEEN_UNVERIFIED
+    event_id = event.get("id")
+    key = _observation_key(event)
+    cursor_name = inbox_cursor_name() if inbox else observation_cursor_name()
+    write_state(cursor_name, {"version": INBOX_CURSOR_VERSION, "cursor": event_id,
+                              "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+    if getattr(_OBSERVATION_LOCAL, "active", False):
+        observed = _OBSERVATION_LOCAL.observed
+        if key in observed:
+            del observed[key]
+            _OBSERVATION_LOCAL.owner_count -= 1
+        _OBSERVATION_LOCAL.observed = observed
+        _FIRST_SEEN_UNVERIFIED = observed
+        return
+    with open(_state_path("first-seen-unverified.lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        observed = _read_first_seen_unverified()
+        if key in observed:
+            del observed[key]
+            write_state("first-seen-unverified.json", {"observed": observed})
+        _FIRST_SEEN_UNVERIFIED = observed
+        fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def _reset_observations() -> None:
+    """Drop observations orphaned by a relay reset before admitting new history."""
+    global _FIRST_SEEN_UNVERIFIED
+    if getattr(_OBSERVATION_LOCAL, "active", False):
+        write_state(observation_recovery_name(), {"dirty": True, "reset": True})
+    write_state(inbox_cursor_name(), {})
+    write_state(observation_cursor_name(), {})
+    if getattr(_OBSERVATION_LOCAL, "active", False):
+        observed = {key: value for key, value in _OBSERVATION_LOCAL.observed.items() if not key.startswith(f"{me()}|")}
+        _OBSERVATION_LOCAL.observed = observed
+        _OBSERVATION_LOCAL.owner_count = 0
+        _FIRST_SEEN_UNVERIFIED = observed
+        return
+    with open(_state_path("first-seen-unverified.lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        observed = _read_first_seen_unverified()
+        observed = {key: value for key, value in observed.items() if not key.startswith(f"{me()}|")}
+        write_state("first-seen-unverified.json", {"observed": observed})
+        _FIRST_SEEN_UNVERIFIED = observed
+        fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def _release_observations(events: list[dict]) -> None:
+    _release_observation_keys({_observation_key(event) for event in events})
+
+
+def _release_observation_keys(keys: set[str]) -> None:
+    """Release observation slots without moving either cursor."""
+    global _FIRST_SEEN_UNVERIFIED
+    if getattr(_OBSERVATION_LOCAL, "active", False):
+        previous = _OBSERVATION_LOCAL.observed
+        observed = {key: value for key, value in previous.items() if key not in keys}
+        _OBSERVATION_LOCAL.observed = observed
+        _OBSERVATION_LOCAL.owner_count -= len(previous) - len(observed)
+        _FIRST_SEEN_UNVERIFIED = observed
+        return
+    with open(_state_path("first-seen-unverified.lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        observed = _read_first_seen_unverified()
+        remaining = {key: value for key, value in observed.items() if key not in keys}
+        if len(remaining) != len(observed):
+            write_state("first-seen-unverified.json", {"observed": remaining})
+        _FIRST_SEEN_UNVERIFIED = remaining
+        fcntl.flock(lock, fcntl.LOCK_UN)
+
+
 COURIER_MAX_ATTEMPTS = 3
 NUDGE_AFTER_S = 300  # a native delivery this old and still unread earns one reminder
 NUDGE_TTL_S = 24 * 3600  # beyond this a reminder is stale, not helpful
@@ -298,7 +455,7 @@ def _paged_events(filters: dict, since: str | None = None) -> list[dict]:
         _ORDER_REFUSED = False  # ask once more; a relay that still refuses and still misorders raises below
         return _pages_in_order(dict(filters))
 
-def _paged_events_relaxed(filters: dict, since: str | None) -> list[dict]:
+def _paged_events_relaxed(filters: dict, since: str | None, on_reset=None) -> list[dict]:
     """A listing from a caller-held cursor, surviving a reset palace: the
     relay refuses a cursor it no longer knows, and a reader's only honest
     fallback is the whole room, from which its cursor is re-derived. The
@@ -311,6 +468,8 @@ def _paged_events_relaxed(filters: dict, since: str | None) -> list[dict]:
     except LogstreamError as exc:
         if not _cursor_refused(exc):
             raise
+        if on_reset is not None:
+            on_reset()
         return _paged_events(dict(filters))
 
 
@@ -2428,24 +2587,12 @@ UNREADABLE_LIMIT = 20
 REASON_CHARS = 160
 
 
-def unreadable_events(chat_id: str | None = None, chats: dict[str, dict] | None = None, since: str | None = None) -> list[dict]:
-    """The bounded error view: chat-room events this host could not accept,
-    newest last, at most UNREADABLE_LIMIT within the hold, each with its
-    bounded reason and the identifiers the event claims, which nothing
-    verified. They change no chat's state, route to nobody and are never
-    acknowledged; they are shown so a damaged or misdirected body is a
-    fact a reader sees, not a silence."""
-    verified, _, _ = verified_chats(chat_id)
+def _fold_unreadable(verified: list[dict], events: list[dict], chats: dict[str, dict] | None) -> list[tuple[str, dict]]:
     accepted = {e["id"] for e in verified}
     scopes = scope_index(verified)
-    filters = {"room": ROOM_CHAT}
-    if chat_id:
-        filters["correlation_id"] = chat_id
-    if since:
-        filters["since_event_id"] = since
     out = []
-    for e in list_events(**filters):
-        if e["type"] not in CHAT_TYPES or e["id"] in accepted or _age(e) > HOLD_S:
+    for e in events:
+        if e["type"] not in CHAT_TYPES or e["id"] in accepted or _hold_expired(e):
             continue
         cid = e.get("correlation_id") or ""
         if chats is not None and cid not in chats:
@@ -2470,8 +2617,53 @@ def unreadable_events(chat_id: str | None = None, chats: dict[str, dict] | None 
                 continue
             after = inner.get("after") or []
             why = (f"the box opens, but an event it follows ({', '.join(after[:4])}) is not here yet, or its sender is not placed in this chat" if after else "the box opens, but its sender is not placed in this chat") + (f" (sealed by {sender_host})" if sender_host else "")
-        out.append({"id": e["id"], "chat": handle_text(cid), "from": handle_text(e.get("from_agent")), "type": e["type"], "at": e.get("created_at"), "reason": inert(why)[:REASON_CHARS], "untrusted": True})
-    return out[-UNREADABLE_LIMIT:]
+        out.append((cid, {"id": e["id"], "chat": handle_text(cid), "from": handle_text(e.get("from_agent")), "type": e["type"], "at": e.get("created_at"), "reason": inert(why)[:REASON_CHARS], "untrusted": True}))
+    return out
+
+
+def unreadable_events(chat_id: str | None = None, chats: dict[str, dict] | None = None, since: str | None = None) -> list[dict]:
+    with _observation_transition():
+        _reclaim_observations_locked()
+        return _unreadable_events(chat_id, chats, since)
+
+
+def _unreadable_events(chat_id: str | None, chats: dict[str, dict] | None, since: str | None) -> list[dict]:
+    """The bounded error view: chat-room events this host could not accept,
+    newest last, at most UNREADABLE_LIMIT within the hold and ahead of the
+    observation cursor, each with its
+    bounded reason and the identifiers the event claims, which nothing
+    verified. They change no chat's state, route to nobody and are never
+    acknowledged; they are shown so a damaged or misdirected body is a
+    fact a reader sees, not a silence."""
+    verified, _, _ = verified_chats(chat_id)
+    events = _OBSERVATION_LOCAL.reconciled_events
+    observation_cursor = read_state(observation_cursor_name()).get("cursor")
+    if observation_cursor is not None and observation_cursor != _OBSERVATION_LOCAL.reconciled_cursor:
+        position = next((index for index, event in enumerate(events) if event["id"] == observation_cursor), None)
+        events = events[position + 1:] if position is not None else []
+    if observation_cursor is None and since:
+        position = next((index for index, event in enumerate(events) if event["id"] == since), None)
+        if position is None:
+            _reset_observations()
+            _reclaim_observations_locked()
+            events = _OBSERVATION_LOCAL.reconciled_events
+            observation_cursor = read_state(observation_cursor_name()).get("cursor")
+            if observation_cursor is not None and observation_cursor != _OBSERVATION_LOCAL.reconciled_cursor:
+                position = next((index for index, event in enumerate(events) if event["id"] == observation_cursor), None)
+                events = events[position + 1:] if position is not None else []
+        else:
+            events = events[position + 1:]
+    if chat_id:
+        events = [event for event in events if (event.get("correlation_id") or "") == chat_id]
+    out = _fold_unreadable(verified, events, chats)
+    return [u for _, u in out[-UNREADABLE_LIMIT:]]
+
+
+def _unreadable_events_by_chat(chats: dict[str, dict], verified: list[dict], events: list[dict]) -> dict[str, list[dict]]:
+    out: dict[str, list[dict]] = {}
+    for cid, unreadable in _fold_unreadable(verified, events, chats):
+        out.setdefault(cid, []).append(unreadable)
+    return {cid: items[-UNREADABLE_LIMIT:] for cid, items in out.items()}
 
 
 def render_unreadable(u: dict) -> str:
@@ -2548,8 +2740,9 @@ def _record_chat_hosts(fixed: dict[str, set[str]]) -> None:
     _CHAT_HOSTS_CACHE.update(path=None)
 
 
-def verified_chats(chat_id: str | None = None) -> tuple[list[dict], dict[str, set[str] | None], dict[str, dict[str, str]]]:
-    events = list_events(room=ROOM_CHAT, correlation_id=chat_id) if chat_id else list_events(room=ROOM_CHAT)
+def verified_chats(chat_id: str | None = None, events: list[dict] | None = None) -> tuple[list[dict], dict[str, set[str] | None], dict[str, dict[str, str]]]:
+    if events is None:
+        events = list_events(room=ROOM_CHAT, correlation_id=chat_id) if chat_id else list_events(room=ROOM_CHAT)
     # Per chat: the two hosts its opening box named, and the host each
     # handle first spoke from. Both come from keys, never from presence or
     # from a field of the event, so a later announcement, however worded,
@@ -2935,6 +3128,14 @@ def inbox_cursor_name() -> str:
     return f"inbox-{re.sub(r'[^A-Za-z0-9._-]', '_', me())}.json"
 
 
+def observation_cursor_name() -> str:
+    return f"observation-{re.sub(r'[^A-Za-z0-9._-]', '_', me())}.json"
+
+
+def observation_recovery_name() -> str:
+    return observation_cursor_name() + ".recovery.json"
+
+
 INBOX_CURSOR_VERSION = 2
 
 
@@ -3056,29 +3257,148 @@ def mark_read(events: list[dict]) -> list[str]:
     return failed
 
 
+@contextlib.contextmanager
+def _observation_transition():
+    global _FIRST_SEEN_UNVERIFIED
+    if getattr(_OBSERVATION_LOCAL, "active", False):
+        yield False
+        return
+    with open(_state_path(observation_cursor_name() + ".lock"), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        recovery = read_state(observation_recovery_name())
+        _OBSERVATION_LOCAL.recovering = bool(recovery.get("dirty"))
+        _OBSERVATION_LOCAL.reset = bool(recovery.get("reset"))
+        write_state(observation_recovery_name(), {"dirty": True, "reset": _OBSERVATION_LOCAL.reset})
+        _OBSERVATION_LOCAL.observed = _read_first_seen_unverified()
+        prefix = f"{me()}|"
+        _OBSERVATION_LOCAL.owner_count = sum(key.startswith(prefix) for key in _OBSERVATION_LOCAL.observed)
+        _OBSERVATION_LOCAL.active = True
+        completed = False
+        try:
+            yield True
+            completed = True
+        finally:
+            try:
+                with open(_state_path("first-seen-unverified.lock"), "a") as state_lock:
+                    fcntl.flock(state_lock, fcntl.LOCK_EX)
+                    stored = _read_first_seen_unverified()
+                    prefix = f"{me()}|"
+                    merged = {key: value for key, value in stored.items() if not key.startswith(prefix)}
+                    merged.update((key, value) for key, value in _OBSERVATION_LOCAL.observed.items() if key.startswith(prefix))
+                    if merged != stored:
+                        write_state("first-seen-unverified.json", {"observed": merged})
+                    _FIRST_SEEN_UNVERIFIED = merged
+                    fcntl.flock(state_lock, fcntl.LOCK_UN)
+                if completed:
+                    write_state(observation_recovery_name(), {})
+            finally:
+                _OBSERVATION_LOCAL.active = False
+                del _OBSERVATION_LOCAL.observed
+                del _OBSERVATION_LOCAL.owner_count
+                del _OBSERVATION_LOCAL.recovering
+                del _OBSERVATION_LOCAL.reset
+                if hasattr(_OBSERVATION_LOCAL, "reconciled_cursor"):
+                    del _OBSERVATION_LOCAL.reconciled_cursor
+                    del _OBSERVATION_LOCAL.reconciled_events
+                fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def _reclaim_observations() -> None:
+    with _observation_transition() as entered:
+        if entered:
+            _reclaim_observations_locked()
+
+
+def _reclaim_observations_locked(verified: list[dict] | None = None, events: list[dict] | None = None) -> None:
+    """Observe in relay order and reclaim the contiguous settled prefix."""
+    filters = {"room": ROOM_CHAT, "stream": STREAM, "limit": PAGE}
+    if getattr(_OBSERVATION_LOCAL, "recovering", False) and getattr(_OBSERVATION_LOCAL, "reset", False):
+        _reset_observations()
+    cursor = read_state(observation_cursor_name()).get("cursor")
+    if verified is None:
+        verified, _, _ = verified_chats()
+    verified_ids = {e["id"] for e in verified}
+    _release_observations(verified)
+    supplied = events is not None
+    recovering = getattr(_OBSERVATION_LOCAL, "recovering", False) and cursor is not None
+    if recovering:
+        events = list(_paged_events_relaxed(filters, None, on_reset=_reset_observations))
+        position = next((index for index, event in enumerate(events) if event["id"] == cursor), None)
+        if position is None:
+            _reset_observations()
+        else:
+            _release_observations(events[:position + 1])
+            events = events[position + 1:]
+    elif events is None:
+        events = _paged_events_relaxed(filters, cursor, on_reset=_reset_observations)
+    elif cursor is not None:
+        position = next((index for index, event in enumerate(events) if event["id"] == cursor), None)
+        if position is None:
+            recovered = _paged_events_relaxed(filters, cursor, on_reset=_reset_observations)
+            if read_state(observation_cursor_name()).get("cursor") == cursor:
+                return
+            events = recovered
+        else:
+            events = events[position + 1:]
+    events = list(events)
+    if cursor is None:
+        prefix = f"{me()}|"
+        known = {_observation_key(event) for event in events}
+        orphans = {key for key in _OBSERVATION_LOCAL.observed if key.startswith(prefix) and key not in known}
+        if orphans and supplied and not recovering:
+            events = list(_paged_events_relaxed(filters, None, on_reset=_reset_observations))
+            known = {_observation_key(event) for event in events}
+            orphans = {key for key in _OBSERVATION_LOCAL.observed if key.startswith(prefix) and key not in known}
+        _release_observation_keys(orphans)
+    _OBSERVATION_LOCAL.reconciled_cursor = cursor
+    _OBSERVATION_LOCAL.reconciled_events = events
+    settled_prefix = True
+    for e in events:
+        if e["type"] not in CHAT_TYPES:
+            continue
+        expired = e["id"] in verified_ids or _hold_expired(e)
+        if settled_prefix and expired:
+            _settle_observation(e)
+        else:
+            settled_prefix = False
+
+
 def advance_cursor() -> None:
+    with _observation_transition():
+        _reclaim_observations_locked()
+        _advance_inbox_cursor()
+
+
+def _advance_inbox_cursor() -> None:
     cursor = inbox_cursor()
     filters = {"room": ROOM_CHAT, "stream": STREAM, "limit": PAGE}
     verified, _, _ = verified_chats()
     verified_ids = {e["id"] for e in verified}
     chats = my_chats()
     seen = seen_ids()
+    observation_cursor = read_state(observation_cursor_name()).get("cursor")
+    events = list(_paged_events_relaxed(filters, cursor, on_reset=_reset_observations))
+    in_observation_prefix = any(e["id"] == observation_cursor for e in events)
     new_cursor = None
-    # The cursor passes an event only once it is settled: verified and
-    # seen, or unverifiable and older than the hold. A key or presence
-    # that has not replicated yet leaves the event behind the cursor, so
-    # it is read once they arrive; junk that never verifies is passed
-    # after the hold, so the cursor is never pinned forever.
-    for e in _paged_events_relaxed(filters, cursor):
+    # The inbox advances only across its own contiguous settled prefix of
+    # verified, acknowledged events and observations whose full hold expired.
+    for e in events:
         if e["type"] not in CHAT_TYPES:
             continue
+        observation_settled = in_observation_prefix
+        if e["id"] == observation_cursor:
+            in_observation_prefix = False
         if e["id"] not in verified_ids:
-            if _age(e) < HOLD_S:
+            if not observation_settled:
+                _hold_expired(e)
                 break
+            _settle_observation(e, inbox=True)
+            new_cursor = e["id"]
             continue
         if e.get("from_agent") != me() and me() in recipients_of(e, chats):
             if e["id"] not in seen:
                 break
+            _settle_observation(e, inbox=True)
             new_cursor = e["id"]
     if new_cursor:
         write_state(inbox_cursor_name(), {"version": INBOX_CURSOR_VERSION, "cursor": new_cursor,
@@ -3215,9 +3535,15 @@ ROW_KINDS = {"chat.invite": "message", "chat.message": "message", "chat.join": "
 
 
 def ledger(handle: str) -> dict:
+    with _observation_transition():
+        return _ledger(handle)
+
+
+def _ledger(handle: str) -> dict:
     """Every chat `handle` is or was a member of, folded for a reader."""
     grouped: dict[str, list] = {}
-    verified_events, _, bindings = verified_chats()
+    room_events = list_events(room=ROOM_CHAT)
+    verified_events, _, bindings = verified_chats(events=room_events)
     # A chat event is a row only as this host verified and ordered it;
     # acknowledgements ride along for the delivery states.
     for e in verified_events:
@@ -3225,13 +3551,25 @@ def ledger(handle: str) -> dict:
     for a in list_events(room=ROOM_CHAT, type="event.ack"):
         grouped.setdefault(a.get("correlation_id") or "", []).append(a)
     known = presence_harnesses()
-    chats = []
+    member_states = {}
     for cid, evs in grouped.items():
         if not cid:
             continue
         st = chat_state([e for e in evs if e["type"] in CHAT_TYPES])
-        if handle not in st["members"]:
-            continue
+        if handle in st["members"]:
+            member_states[cid] = st
+    _reclaim_observations_locked(verified_events, room_events)
+    observation_cursor = read_state(observation_cursor_name()).get("cursor")
+    if observation_cursor is not None:
+        position = next((index for index, event in enumerate(room_events) if event["id"] == observation_cursor), None)
+        observation_events = room_events[position + 1:] if position is not None else []
+    else:
+        observation_events = room_events
+    member_events = [e for e in observation_events if (e.get("correlation_id") or "") in member_states]
+    unreadable_by_chat = _unreadable_events_by_chat(member_states, verified_events, member_events)
+    chats = []
+    for cid, st in member_states.items():
+        evs = grouped[cid]
         states = delivery_states(evs, st["routes"], bindings)
         rows = []
         for e in visible_history(evs, st, handle):
@@ -3266,7 +3604,7 @@ def ledger(handle: str) -> dict:
             "harnesses": {m: harness_of_handle(m, known) for m in st["members"]},
             "close_requested_by": st["close_requested_by"], "closed_by": st["closed_by"], "close_cause": st["close_cause"], "messages": st["messages"],
             "rows": rows, "handshake": handshake,
-            "unreadable": unreadable_events(cid),
+            "unreadable": unreadable_by_chat.get(cid, []),
         })
     chats.sort(key=lambda c: c["last"] or "", reverse=True)
     return {"agent": handle, "chats": chats}

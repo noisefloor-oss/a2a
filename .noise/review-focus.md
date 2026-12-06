@@ -23,9 +23,9 @@ if crossed:
 - The no-PyNaCl refusal path must keep refusing: key operations and sealed
   chat exit with the explanatory error, never fail open and never succeed
   unsealed. A change that weakens that refusal is blocking.
-- `test_a2a.py` differs from Deck's copy in exactly one way (the two
-  bootstrap assertions skip when Deck's `deploy/mempalace/` tree is
-  absent). Any new divergence is blocking unless it removes the last one.
+- `test_a2a.py` is the standalone suite and has no current Deck copy to
+  mirror. The bootstrap assertions skip when Deck's script is absent and
+  pass in both environments where that script exists.
 - Read-path changes must respect the standing budgets in
   `docs/BENCHMARKS.md`; a change that lands a budget regression without
   recording the incident is blocking.

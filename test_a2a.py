@@ -488,6 +488,7 @@ class A2ACase(unittest.TestCase):
     def setUp(self):
         if not HAVE_NACL:
             self.skipTest("PyNaCl is not installed for this interpreter; every chat body is sealed, so nothing here can run")
+        a2a._FIRST_SEEN_UNVERIFIED = None
         self.ls = FakeLogstream()
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -4894,6 +4895,7 @@ class A2ATest(A2ACase):
                     with self.subTest(initial=initial, adopted=adopted, kind=kind, metadata=metadata, body=body):
                         self.ls.events = list(baseline)
                         self.ls.n = sequence
+                        a2a._reset_observations()
                         event = self.ls._append({"type": kind, "stream": a2a.STREAM, "room": a2a.ROOM_CHAT,
                                                 "from_agent": "alice", "to_agent": cid, "correlation_id": cid,
                                                 "metadata": {"lifecycle": "hosted", **metadata}, "body": body})
@@ -5739,7 +5741,8 @@ class SealedAuthorityTest(A2ACase):
                     self.assertEqual(a2a.unread(for_delivery=True), [], "automatic delivery is already settled")
                 # Reset for the next case: the courier's ack is a delivery.
                 self.ls.events[:] = [e for e in self.ls.events if e["type"] != "event.ack"]
-                a2a.write_state(a2a.inbox_cursor_name(), {})
+                with self.as_agent("alice"):
+                    a2a._reset_observations()
         # Junk that never verifies does not pin the cursor past the hold.
         with self.as_agent("mallory"):
             junk = a2a.append("chat.message", a2a.ROOM_CHAT, to="alice", correlation_id=invite["correlation_id"], body="x", status="open", metadata={"host": "hostZ"})
@@ -5753,10 +5756,518 @@ class SealedAuthorityTest(A2ACase):
         with self.as_agent("alice"):
             a2a.advance_cursor()
             self.assertLess(a2a.read_state(a2a.inbox_cursor_name()).get("cursor"), junk["id"], "still behind the junk while it is fresh")
-        with mock.patch.object(a2a, "_age", return_value=a2a.HOLD_S + 1), self.as_agent("alice"):
+        with mock.patch.object(a2a, "_hold_expired", return_value=True), self.as_agent("alice"):
             a2a.advance_cursor()
             self.assertGreater(a2a.read_state(a2a.inbox_cursor_name()).get("cursor"), junk["id"], "past the junk once the hold ran out")
 
+
+    def test_a_late_event_with_an_old_timestamp_stays_behind_the_cursor_until_verified(self):
+        """An old relay timestamp is not a first observation. A late event
+        stays visible in the bounded error view and behind the inbox cursor;
+        once its key arrives, it is read rather than skipped forever."""
+        self.two_hosts()
+        with self.state_b, self.host_b:
+            self.run_cli("far", "chat", "alice", "arrived late, written earlier")
+        invite = [e for e in self.ls.events if e["type"] == "chat.invite"][-1]
+        invite["created_at"] = "2000-01-01T00:00:00Z"
+        hidden = self.hide(lambda e: not (e["type"] == "key.announce" and a2a.metadata_of(e).get("host") == "hostB"))
+        with self.as_agent("alice"):
+            a2a.advance_cursor()
+            self.assertEqual(a2a.unread(), [], "the old event is still waiting for its key")
+            self.assertIn(invite["id"], [u["id"] for u in a2a.unreadable_events()], "the local hold keeps it visible while unverified")
+        self.restore(hidden)
+        with self.as_agent("alice"):
+            self.assertEqual([e["id"] for e in a2a.unread()], [invite["id"]], "verification settles the held event")
+
+    def test_the_observation_hold_does_not_depend_on_created_at(self):
+        old = {"id": "old-event", "created_at": "2000-01-01T00:00:00Z"}
+        with mock.patch.object(a2a.time, "time", return_value=100.0):
+            self.assertFalse(a2a._hold_expired(old))
+        with mock.patch.object(a2a.time, "time", return_value=100.0 + a2a.HOLD_S - 1):
+            self.assertFalse(a2a._hold_expired(old))
+        with mock.patch.object(a2a.time, "time", return_value=100.0 + a2a.HOLD_S):
+            self.assertTrue(a2a._hold_expired(old))
+
+        missing = {"id": "missing-timestamp"}
+        with mock.patch.object(a2a.time, "time", return_value=200.0):
+            self.assertFalse(a2a._hold_expired(missing), "a missing timestamp starts a hold, not an immediate pass")
+        a2a._FIRST_SEEN_UNVERIFIED = None
+        with mock.patch.object(a2a.time, "time", return_value=200.0 + a2a.HOLD_S):
+            self.assertTrue(a2a._hold_expired(missing), "a later one-shot command resumes the same first observation")
+
+    def test_cold_unreadable_backlog_batches_observation_persistence(self):
+        events = [{"id": f"cold-{index}", "type": "chat.message", "correlation_id": "chat-cold", "created_at": "2000-01-01T00:00:00Z", "from_agent": "mallory"} for index in range(a2a.HOLD_OBSERVATIONS_MAX)]
+        with self.as_agent("alice"), \
+            mock.patch.object(a2a, "verified_chats", return_value=([], {}, {})), \
+            mock.patch.object(a2a, "_paged_events_relaxed", return_value=events), \
+            mock.patch.object(a2a, "list_events", return_value=events), \
+            mock.patch.object(a2a, "open_inner", return_value=({}, "damaged", None, None)), \
+            mock.patch.object(a2a, "write_state", wraps=a2a.write_state) as writes:
+            self.assertEqual(len(a2a.unreadable_events()), a2a.UNREADABLE_LIMIT)
+            map_writes = [call for call in writes.call_args_list if call.args[0] == "first-seen-unverified.json"]
+            self.assertLessEqual(len(map_writes), 1)
+            self.assertEqual(len(a2a._read_first_seen_unverified()), a2a.HOLD_OBSERVATIONS_MAX)
+
+    def test_over_capacity_observations_expire_without_restarting(self):
+        events = [{"id": f"event-{index}", "type": "chat.message", "created_at": "2000-01-01T00:00:00Z", "from_agent": "mallory"} for index in range(a2a.HOLD_OBSERVATIONS_MAX + 1)]
+        sentinel = {"id": "sentinel", "key": "sentinel", "type": "chat.message", "correlation_id": "chat-1", "created_at": "2000-01-01T00:00:00Z", "from_agent": "bob"}
+        def paged(_filters, cursor, **_kwargs):
+            rows = events + [sentinel]
+            start = [row["id"] for row in rows].index(cursor) + 1 if cursor else 0
+            return iter(rows[start:])
+        with self.as_agent("alice"), mock.patch.object(a2a, "_paged_events_relaxed", side_effect=paged):
+            for event in events:
+                self.assertFalse(a2a._hold_expired(event))
+            self.assertEqual(len(a2a._FIRST_SEEN_UNVERIFIED), a2a.HOLD_OBSERVATIONS_MAX)
+        def listed(**filters):
+            return list(paged(filters, filters.get("since_event_id")))
+        callers = (
+            mock.patch.object(a2a, "list_events", side_effect=listed),
+            mock.patch.object(a2a, "verified_chats", return_value=([sentinel], {}, {})),
+            mock.patch.object(a2a, "_paged_events_relaxed", side_effect=paged),
+            mock.patch.object(a2a, "my_chats", return_value={"chat-1": {"routes": {"sentinel": ["alice"]}}}),
+            mock.patch.object(a2a, "seen_ids", return_value={"sentinel"}),
+        )
+        later = time.time() + a2a.HOLD_S + 1
+        with self.as_agent("alice"), callers[0], callers[1], callers[2], callers[3], callers[4]:
+            self.assertEqual(len(a2a.unreadable_events()), a2a.UNREADABLE_LIMIT, "the error view stays bounded while every event remains held")
+            self.assertIn(events[-1]["id"], [u["id"] for u in a2a.unreadable_events()], "the newest unverified event is held, not dropped")
+            self.assertIsNone(a2a.read_state(a2a.inbox_cursor_name()).get("cursor"), "the cursor waits behind the newest event")
+            with mock.patch.object(a2a.time, "time", return_value=later):
+                for index in range(a2a.HOLD_OBSERVATIONS_MAX):
+                    self.assertTrue(a2a._hold_expired(events[index]), f"event-{index} must settle on its first expired observation")
+                self.assertFalse(a2a._hold_expired(events[-1]), "the newly admitted event gets its own full hold")
+                self.assertEqual([u["id"] for u in a2a.unreadable_events()], [events[-1]["id"]])
+                a2a.advance_cursor()
+                self.assertEqual(a2a.read_state(a2a.observation_cursor_name()).get("cursor"), "event-3999", "the expired prefix settles while the new hold blocks the cursor")
+            with mock.patch.object(a2a.time, "time", return_value=later + a2a.HOLD_S):
+                a2a.advance_cursor()
+                self.assertEqual(a2a.read_state(a2a.observation_cursor_name()).get("cursor"), "sentinel", "the verified sentinel follows every expired event")
+                self.assertEqual(a2a.unreadable_events(), [])
+                self.assertEqual(a2a.read_state(a2a.inbox_cursor_name()).get("cursor"), "sentinel", "the cursor can advance after every hold expires")
+        with self.as_agent("alice"), callers[0], callers[1], callers[2], callers[3], callers[4]:
+            state = a2a._read_first_seen_unverified()
+            self.assertLessEqual(len(state), a2a.HOLD_OBSERVATIONS_MAX)
+            a2a._FIRST_SEEN_UNVERIFIED = None
+            with mock.patch.object(a2a.time, "time", return_value=later + 2 * a2a.HOLD_S):
+                self.assertEqual(a2a.unreadable_events(), [], "the settled cursor keeps old events out of later scans")
+                a2a.advance_cursor()
+                self.assertEqual(a2a.read_state(a2a.inbox_cursor_name()).get("cursor"), "sentinel", "a cache reset cannot restart a completed hold")
+
+    def test_repeated_overflow_cycles_never_restart_completed_holds(self):
+        with mock.patch.object(a2a, "HOLD_OBSERVATIONS_MAX", 3):
+            events = [{"id": f"cycle-{index}", "type": "chat.message", "created_at": "2000-01-01T00:00:00Z", "from_agent": "mallory"} for index in range(8)]
+            sentinel = {"id": "cycle-sentinel", "key": "cycle-sentinel", "type": "chat.message", "correlation_id": "chat-1", "created_at": "2000-01-01T00:00:00Z", "from_agent": "bob"}
+            def paged(_filters, cursor, **_kwargs):
+                rows = events + [sentinel]
+                start = [row["id"] for row in rows].index(cursor) + 1 if cursor else 0
+                return iter(rows[start:])
+            def listed(**filters):
+                cursor = filters.get("since_event_id")
+                return paged(filters, cursor)
+            callers = (
+                mock.patch.object(a2a, "list_events", side_effect=listed),
+                mock.patch.object(a2a, "verified_chats", return_value=([sentinel], {}, {})),
+                mock.patch.object(a2a, "_paged_events_relaxed", side_effect=paged),
+                mock.patch.object(a2a, "my_chats", return_value={"chat-1": {"routes": {"cycle-sentinel": ["alice"]}}}),
+                mock.patch.object(a2a, "seen_ids", return_value={"cycle-sentinel"}),
+            )
+            start = time.time()
+            with self.as_agent("alice"), callers[0], callers[1], callers[2], callers[3], callers[4]:
+                for cycle in range(12):
+                    with mock.patch.object(a2a.time, "time", return_value=start + cycle * (a2a.HOLD_S + 1)):
+                        a2a.unreadable_events()
+                        a2a.advance_cursor()
+                        a2a._FIRST_SEEN_UNVERIFIED = None
+                self.assertEqual(a2a.read_state(a2a.inbox_cursor_name()).get("cursor"), "cycle-sentinel", "repeated overflow cycles cannot restart completed holds")
+
+    def test_verified_settlement_releases_the_observation_slot(self):
+        with mock.patch.object(a2a, "HOLD_OBSERVATIONS_MAX", 1):
+            held = {"id": "held-verified", "type": "chat.message", "correlation_id": "chat-1", "from_agent": "bob"}
+            with self.as_agent("alice"):
+                self.assertFalse(a2a._hold_expired(held))
+            with self.as_agent("alice"), \
+                mock.patch.object(a2a, "verified_chats", return_value=([held], {}, {})), \
+                mock.patch.object(a2a, "_paged_events_relaxed", side_effect=lambda *args, **kwargs: iter([held])), \
+                mock.patch.object(a2a, "my_chats", return_value={"chat-1": {"routes": {"held-verified": ["alice"]}}}), \
+                mock.patch.object(a2a, "seen_ids", return_value={"held-verified"}):
+                a2a.advance_cursor()
+            a2a._FIRST_SEEN_UNVERIFIED = None
+            fresh = {"id": "fresh-after-verified"}
+            with self.as_agent("alice"):
+                self.assertFalse(a2a._hold_expired(fresh), "a verified settled event frees its slot for a new observation")
+                self.assertIn("alice|fresh-after-verified", a2a._read_first_seen_unverified())
+                with mock.patch.object(a2a.time, "time", return_value=time.time() + 20 * a2a.HOLD_S):
+                    self.assertTrue(a2a._hold_expired(fresh), "the new observation can expire normally")
+
+    def test_observation_settlement_is_scoped_to_the_cursor_owner(self):
+        shared = {"id": "shared-event", "type": "chat.message"}
+        with self.as_agent("alice"), mock.patch.object(a2a.time, "time", return_value=100.0):
+            self.assertFalse(a2a._hold_expired(shared))
+        with self.as_agent("bob"), mock.patch.object(a2a.time, "time", return_value=100.0):
+            self.assertFalse(a2a._hold_expired(shared))
+        with self.as_agent("alice"):
+            a2a._settle_observation(shared)
+        a2a._FIRST_SEEN_UNVERIFIED = None
+        with self.as_agent("bob"), mock.patch.object(a2a.time, "time", return_value=100.0 + a2a.HOLD_S):
+            self.assertTrue(a2a._hold_expired(shared), "Alice's cursor cannot delete Bob's observation")
+            a2a._settle_observation(shared)
+        self.assertEqual(a2a._read_first_seen_unverified(), {})
+
+    def test_verified_events_outside_the_readers_routes_release_their_slots(self):
+        with mock.patch.object(a2a, "HOLD_OBSERVATIONS_MAX", 1):
+            held = {"id": "held-outside", "type": "chat.message", "correlation_id": "chat-1", "from_agent": "bob"}
+            sentinel = {"id": "sentinel-outside", "key": "sentinel-outside", "type": "chat.message", "correlation_id": "chat-1", "from_agent": "carol"}
+            with self.as_agent("alice"):
+                self.assertFalse(a2a._hold_expired(held))
+                with mock.patch.object(a2a, "verified_chats", return_value=([held, sentinel], {}, {})), \
+                    mock.patch.object(a2a, "_paged_events_relaxed", side_effect=lambda *args, **kwargs: iter([held, sentinel])), \
+                    mock.patch.object(a2a, "my_chats", return_value={"chat-1": {"routes": {"sentinel-outside": ["alice"]}}}), \
+                    mock.patch.object(a2a, "seen_ids", return_value={"sentinel-outside"}):
+                    a2a.advance_cursor()
+                self.assertEqual(a2a.read_state(a2a.inbox_cursor_name()).get("cursor"), "sentinel-outside")
+                self.assertEqual(a2a._read_first_seen_unverified(), {})
+                self.assertFalse(a2a._hold_expired({"id": "fresh-outside"}), "verification outside Alice's routes still frees the slot")
+
+    def test_verified_events_release_slots_behind_an_unsettled_prefix(self):
+        with mock.patch.object(a2a, "HOLD_OBSERVATIONS_MAX", 1):
+            earlier = {"id": "earlier-held", "type": "chat.message", "correlation_id": "chat-a", "from_agent": "mallory"}
+            later = {"id": "later-verified", "type": "chat.message", "correlation_id": "chat-a", "from_agent": "carol"}
+            sentinel = {"id": "release-sentinel", "key": "release-sentinel", "type": "chat.message", "correlation_id": "chat-a", "from_agent": "bob"}
+            rows = [earlier, later, sentinel]
+            def paged(_filters, cursor, **_kwargs):
+                start = [row["id"] for row in rows].index(cursor) + 1 if cursor else 0
+                return iter(rows[start:])
+            with self.as_agent("alice"):
+                self.assertFalse(a2a._hold_expired(later))
+                with mock.patch.object(a2a, "verified_chats", return_value=([later, sentinel], {}, {})), \
+                    mock.patch.object(a2a, "_paged_events_relaxed", side_effect=paged), \
+                    mock.patch.object(a2a, "my_chats", return_value={"chat-a": {"routes": {"release-sentinel": ["alice"]}, "left": []}}), \
+                    mock.patch.object(a2a, "seen_ids", return_value={"release-sentinel"}):
+                    a2a.advance_cursor()
+                    self.assertEqual(set(a2a._read_first_seen_unverified()), {"alice|earlier-held"})
+                    with mock.patch.object(a2a.time, "time", return_value=time.time() + a2a.HOLD_S + 1):
+                        a2a.advance_cursor()
+                    self.assertEqual(a2a.read_state(a2a.inbox_cursor_name()).get("cursor"), "release-sentinel")
+                    self.assertEqual(a2a._read_first_seen_unverified(), {})
+
+    def test_reset_during_filtered_read_repeats_global_ordered_admission(self):
+        with mock.patch.object(a2a, "HOLD_OBSERVATIONS_MAX", 2):
+            rows = [
+                {"id": "reset-filter-a", "type": "chat.message", "correlation_id": "chat-a", "from_agent": "mallory"},
+                {"id": "reset-filter-b1", "type": "chat.message", "correlation_id": "chat-b", "from_agent": "mallory"},
+                {"id": "reset-filter-b2", "type": "chat.message", "correlation_id": "chat-b", "from_agent": "mallory"},
+            ]
+            def paged(_filters, cursor, **_kwargs):
+                start = [row["id"] for row in rows].index(cursor) + 1 if cursor else 0
+                return iter(rows[start:])
+            with self.as_agent("alice"), \
+                mock.patch.object(a2a, "verified_chats", return_value=([], {}, {})), \
+                mock.patch.object(a2a, "_paged_events_relaxed", side_effect=paged), \
+                mock.patch.object(a2a, "open_inner", return_value=({}, "damaged", None, None)), \
+                mock.patch.object(a2a, "my_chats", return_value={}), \
+                mock.patch.object(a2a, "seen_ids", return_value=set()):
+                a2a.unreadable_events("chat-b", since="discarded-inbox-cursor")
+                self.assertEqual(set(a2a._read_first_seen_unverified()), {"alice|reset-filter-a", "alice|reset-filter-b1"})
+                with mock.patch.object(a2a.time, "time", return_value=time.time() + a2a.HOLD_S + 1):
+                    a2a.advance_cursor()
+                    self.assertEqual(set(a2a._read_first_seen_unverified()), {"alice|reset-filter-b2"})
+
+    def test_arrivals_between_reclaim_and_filtered_read_keep_relay_order(self):
+        with mock.patch.object(a2a, "HOLD_OBSERVATIONS_MAX", 2):
+            rows = []
+            arrivals = [
+                {"id": "arrival-a", "type": "chat.message", "correlation_id": "chat-a", "from_agent": "mallory"},
+                {"id": "arrival-b1", "type": "chat.message", "correlation_id": "chat-b", "from_agent": "mallory"},
+                {"id": "arrival-b2", "type": "chat.message", "correlation_id": "chat-b", "from_agent": "mallory"},
+            ]
+            arrived = False
+            def paged(_filters, cursor, **_kwargs):
+                start = [row["id"] for row in rows].index(cursor) + 1 if cursor else 0
+                return iter(rows[start:])
+            def listed(**_filters):
+                nonlocal arrived
+                if not arrived:
+                    arrived = True
+                    rows.extend(arrivals)
+                return [event for event in arrivals if event["correlation_id"] == "chat-b"]
+            with self.as_agent("alice"), \
+                mock.patch.object(a2a, "verified_chats", return_value=([], {}, {})), \
+                mock.patch.object(a2a, "_paged_events_relaxed", side_effect=paged), \
+                mock.patch.object(a2a, "list_events", side_effect=listed), \
+                mock.patch.object(a2a, "open_inner", return_value=({}, "damaged", None, None)), \
+                mock.patch.object(a2a, "my_chats", return_value={}), \
+                mock.patch.object(a2a, "seen_ids", return_value=set()):
+                a2a.unreadable_events("chat-b")
+                self.assertEqual(a2a._read_first_seen_unverified(), {})
+                if not arrived:
+                    rows.extend(arrivals)
+                a2a.advance_cursor()
+                self.assertEqual(set(a2a._read_first_seen_unverified()), {"alice|arrival-a", "alice|arrival-b1"})
+                with mock.patch.object(a2a.time, "time", return_value=time.time() + a2a.HOLD_S + 1):
+                    a2a.advance_cursor()
+                    self.assertEqual(set(a2a._read_first_seen_unverified()), {"alice|arrival-b2"})
+
+    def test_filtered_scan_order_cannot_starve_the_oldest_unsettled_event(self):
+        with mock.patch.object(a2a, "HOLD_OBSERVATIONS_MAX", 1):
+            earlier = {"id": "earlier", "type": "chat.message", "correlation_id": "chat-a"}
+            later = {"id": "later", "type": "chat.message", "correlation_id": "chat-b"}
+            sentinel = {"id": "filtered-sentinel", "key": "filtered-sentinel", "type": "chat.message", "correlation_id": "chat-a", "from_agent": "bob"}
+            def paged(_filters, cursor, **_kwargs):
+                rows = [earlier, later, sentinel]
+                start = [row["id"] for row in rows].index(cursor) + 1 if cursor else 0
+                return iter(rows[start:])
+            with self.as_agent("alice"), mock.patch.object(a2a, "verified_chats", return_value=([sentinel], {}, {})), mock.patch.object(a2a, "my_chats", return_value={"chat-a": {"routes": {"filtered-sentinel": ["alice"]}}}), mock.patch.object(a2a, "seen_ids", return_value={"filtered-sentinel"}), mock.patch.object(a2a, "list_events", side_effect=lambda **filters: [row for row in [earlier, later, sentinel] if not filters.get("correlation_id") or row.get("correlation_id") == filters["correlation_id"]]):
+                with mock.patch.object(a2a, "_paged_events_relaxed", side_effect=paged):
+                    self.assertIn("later", [u["id"] for u in a2a.unreadable_events("chat-b")])
+                for day in (2, 20):
+                    with mock.patch.object(a2a.time, "time", return_value=time.time() + day * a2a.HOLD_S), \
+                        mock.patch.object(a2a, "_paged_events_relaxed", side_effect=paged):
+                        a2a.advance_cursor()
+                self.assertEqual(a2a.read_state(a2a.inbox_cursor_name()).get("cursor"), "filtered-sentinel", "expired later events cannot block the older event forever")
+
+    def test_a_long_lived_reader_observes_capacity_reclaimed_elsewhere(self):
+        with mock.patch.object(a2a, "HOLD_OBSERVATIONS_MAX", 1):
+            with self.as_agent("alice"):
+                self.assertFalse(a2a._hold_expired({"id": "elsewhere-old"}))
+                stale = dict(a2a._FIRST_SEEN_UNVERIFIED)
+                a2a._settle_observation({"id": "elsewhere-old"})
+                a2a._FIRST_SEEN_UNVERIFIED = stale
+                self.assertFalse(a2a._hold_expired({"id": "elsewhere-new"}), "the locked admission path sees the newly free slot")
+                self.assertIn("alice|elsewhere-new", a2a._read_first_seen_unverified())
+                with mock.patch.object(a2a.time, "time", return_value=time.time() + a2a.HOLD_S):
+                    self.assertTrue(a2a._hold_expired({"id": "elsewhere-new"}))
+
+    def test_capacity_is_independent_per_cursor_owner(self):
+        with mock.patch.object(a2a, "HOLD_OBSERVATIONS_MAX", 1):
+            with self.as_agent("alice"):
+                self.assertFalse(a2a._hold_expired({"id": "alice-full"}))
+            with self.as_agent("bob"):
+                self.assertFalse(a2a._hold_expired({"id": "bob-new"}), "Alice's full map cannot prevent Bob's first observation")
+                self.assertIn("bob|bob-new", a2a._read_first_seen_unverified())
+                with mock.patch.object(a2a.time, "time", return_value=time.time() + a2a.HOLD_S):
+                    self.assertTrue(a2a._hold_expired({"id": "bob-new"}))
+
+    def test_reclamation_never_advances_past_unread_verified_mail(self):
+        with mock.patch.object(a2a, "HOLD_OBSERVATIONS_MAX", 1):
+            earlier = {"id": "verified-unread", "type": "chat.message", "correlation_id": "chat-1", "from_agent": "bob"}
+            later = {"id": "expired-later", "type": "chat.message", "correlation_id": "chat-1", "from_agent": "mallory"}
+            with self.as_agent("alice"):
+                self.assertFalse(a2a._hold_expired(later))
+                with mock.patch.object(a2a.time, "time", return_value=time.time() + a2a.HOLD_S + 1), \
+                    mock.patch.object(a2a, "verified_chats", return_value=([earlier], {}, {})), \
+                    mock.patch.object(a2a, "_paged_events_relaxed", side_effect=lambda *args, **kwargs: iter([earlier, later])), \
+                    mock.patch.object(a2a, "my_chats", return_value={"chat-1": {"routes": {"verified-unread": ["alice"]}, "left": []}}), \
+                    mock.patch.object(a2a, "seen_ids", return_value=set()):
+                    a2a.advance_cursor()
+                    self.assertIsNone(a2a.read_state(a2a.inbox_cursor_name()).get("cursor"), "an unread verified message still holds the cursor")
+                    self.assertEqual([e["id"] for e in a2a.unread()], ["verified-unread"], "reclamation does not acknowledge the message")
+
+    def test_relay_reset_clears_orphaned_observation_state(self):
+        with mock.patch.object(a2a, "HOLD_OBSERVATIONS_MAX", 1):
+            with self.as_agent("alice"):
+                self.assertFalse(a2a._hold_expired({"id": "orphaned-old"}))
+                a2a.write_state(a2a.inbox_cursor_name(), {"version": a2a.INBOX_CURSOR_VERSION, "cursor": "evt_reset_orphaned"})
+                a2a.advance_cursor()
+                self.assertEqual(a2a._read_first_seen_unverified(), {}, "discarded relay history cannot leave a full map")
+
+    def test_expired_filtered_observations_stay_within_total_capacity(self):
+        with mock.patch.object(a2a, "HOLD_OBSERVATIONS_MAX", 3):
+            rows = [
+                {"id": "a", "type": "chat.message", "correlation_id": "chat-a", "from_agent": "mallory"},
+                {"id": "x", "type": "chat.message", "correlation_id": "chat-a", "from_agent": "mallory"},
+                *[{"id": event_id, "type": "chat.message", "correlation_id": "chat-b", "from_agent": "mallory"} for event_id in ("b", "c", "d", "e")],
+            ]
+            def paged(_filters, cursor, **_kwargs):
+                start = [row["id"] for row in rows].index(cursor) + 1 if cursor else 0
+                return iter(rows[start:])
+            def listed(**filters):
+                events = list(paged(filters, filters.get("since_event_id")))
+                return [event for event in events if event["correlation_id"] == filters.get("correlation_id", event["correlation_id"])]
+            start = time.time()
+            with self.as_agent("alice"), \
+                mock.patch.object(a2a, "verified_chats", return_value=([], {}, {})), \
+                mock.patch.object(a2a, "_paged_events_relaxed", side_effect=paged), \
+                mock.patch.object(a2a, "list_events", side_effect=listed), \
+                mock.patch.object(a2a, "open_inner", return_value=({}, "damaged", None, None)):
+                a2a.unreadable_events("chat-b")
+                self.assertEqual(set(a2a._read_first_seen_unverified()), {"alice|a", "alice|x", "alice|b"})
+                with mock.patch.object(a2a.time, "time", return_value=start + a2a.HOLD_S + 1):
+                    a2a.unreadable_events("chat-b")
+                    self.assertEqual(set(a2a._read_first_seen_unverified()), {"alice|c", "alice|d", "alice|e"})
+                    self.assertEqual(a2a.read_state(a2a.observation_cursor_name()).get("cursor"), "b")
+                with mock.patch.object(a2a.time, "time", return_value=start + 2 * a2a.HOLD_S + 2):
+                    a2a.unreadable_events("chat-b")
+                    self.assertEqual(a2a._read_first_seen_unverified(), {})
+                    self.assertEqual(a2a.read_state(a2a.observation_cursor_name()).get("cursor"), "e")
+
+    def test_expired_metadata_stays_bounded_behind_a_verified_unread_prefix(self):
+        with mock.patch.object(a2a, "HOLD_OBSERVATIONS_MAX", 3):
+            unread = {"id": "verified-prefix", "key": "verified-prefix", "type": "chat.message", "correlation_id": "chat-1", "from_agent": "bob"}
+            events = [{"id": f"batch-{index}", "type": "chat.message", "created_at": "2000-01-01T00:00:00Z", "from_agent": "mallory"} for index in range(15)]
+            rows = [unread] + events
+            def paged(_filters, cursor, **_kwargs):
+                start = [row["id"] for row in rows].index(cursor) + 1 if cursor else 0
+                return iter(rows[start:])
+            def listed(**filters):
+                cursor = filters.get("since_event_id")
+                return paged(filters, cursor)
+            with self.as_agent("alice"), \
+                mock.patch.object(a2a, "list_events", side_effect=listed), \
+                mock.patch.object(a2a, "verified_chats", return_value=([unread], {}, {})), \
+                mock.patch.object(a2a, "_paged_events_relaxed", side_effect=paged), \
+                mock.patch.object(a2a, "my_chats", return_value={"chat-1": {"routes": {"verified-prefix": ["alice"]}, "left": []}}), \
+                mock.patch.object(a2a, "seen_ids", return_value=set()):
+                start = time.time()
+                for cycle in range(5):
+                    with mock.patch.object(a2a.time, "time", return_value=start + cycle * (a2a.HOLD_S + 1)):
+                        a2a.unreadable_events()
+                        a2a.advance_cursor()
+                        self.assertLessEqual(len(a2a._read_first_seen_unverified()), 3, f"cycle {cycle} must not retain another expired batch")
+                        a2a._FIRST_SEEN_UNVERIFIED = None
+                self.assertIsNone(a2a.read_state(a2a.inbox_cursor_name()).get("cursor"), "the verified prefix remains unread")
+                self.assertEqual([e["id"] for e in a2a.unread()], ["verified-prefix"])
+
+    def test_an_observation_cursor_behind_an_upgraded_inbox_cannot_skip_new_events(self):
+        prefix = {"id": "upgrade-prefix", "key": "upgrade-prefix", "type": "chat.message", "correlation_id": "chat-1", "from_agent": "bob"}
+        old_junk = {"id": "upgrade-old-junk", "type": "chat.message", "correlation_id": "chat-1", "from_agent": "mallory"}
+        existing = {"id": "upgrade-existing", "key": "upgrade-existing", "type": "chat.message", "correlation_id": "chat-1", "from_agent": "bob"}
+        fresh = {"id": "upgrade-fresh", "key": "upgrade-fresh", "type": "chat.message", "correlation_id": "chat-1", "from_agent": "bob"}
+        rows = [prefix, old_junk, existing, fresh]
+        def paged(_filters, cursor, **_kwargs):
+            start = [row["id"] for row in rows].index(cursor) + 1 if cursor else 0
+            return iter(rows[start:])
+        with self.as_agent("alice"):
+            a2a.write_state(a2a.inbox_cursor_name(), {"version": a2a.INBOX_CURSOR_VERSION, "cursor": existing["id"]})
+            with mock.patch.object(a2a, "verified_chats", return_value=([prefix, existing], {}, {})), \
+                mock.patch.object(a2a, "_paged_events_relaxed", side_effect=paged), \
+                mock.patch.object(a2a, "my_chats", return_value={"chat-1": {"routes": {"upgrade-existing": ["alice"], "upgrade-fresh": ["alice"]}, "left": []}}), \
+                mock.patch.object(a2a, "seen_ids", return_value={"upgrade-existing"}):
+                a2a.advance_cursor()
+                self.assertEqual(a2a.read_state(a2a.observation_cursor_name()).get("cursor"), "upgrade-prefix")
+                self.assertEqual(a2a.read_state(a2a.inbox_cursor_name()).get("cursor"), "upgrade-existing")
+                self.assertIn("alice|upgrade-fresh", a2a._read_first_seen_unverified())
+            with mock.patch.object(a2a, "verified_chats", return_value=([prefix, existing, fresh], {}, {})), \
+                mock.patch.object(a2a, "_paged_events_relaxed", side_effect=paged), \
+                mock.patch.object(a2a, "my_chats", return_value={"chat-1": {"routes": {"upgrade-existing": ["alice"], "upgrade-fresh": ["alice"]}, "left": []}}), \
+                mock.patch.object(a2a, "seen_ids", return_value={"upgrade-existing"}):
+                self.assertEqual([e["id"] for e in a2a.unread()], ["upgrade-fresh"])
+
+    def test_interrupted_transition_releases_entries_behind_the_durable_cursor(self):
+        with mock.patch.object(a2a, "HOLD_OBSERVATIONS_MAX", 1), self.as_agent("alice"):
+            expired = {"id": "interrupted-expired", "type": "chat.message", "correlation_id": "chat-1", "from_agent": "mallory"}
+            following = {"id": "interrupted-following", "type": "chat.message", "correlation_id": "chat-1", "from_agent": "mallory"}
+            rows = [expired, following]
+            start = time.time()
+            with mock.patch.object(a2a.time, "time", return_value=start):
+                self.assertFalse(a2a._hold_expired(expired))
+            a2a.write_state(a2a.observation_cursor_name(), {"version": a2a.INBOX_CURSOR_VERSION, "cursor": expired["id"]})
+            a2a.write_state(a2a.observation_recovery_name(), {"dirty": True})
+            def paged(_filters, cursor, **_kwargs):
+                position = [row["id"] for row in rows].index(cursor) + 1 if cursor else 0
+                return iter(rows[position:])
+            with mock.patch.object(a2a, "verified_chats", side_effect=a2a.LogstreamError("offline")):
+                with self.assertRaises(a2a.LogstreamError):
+                    a2a.advance_cursor()
+            self.assertTrue(a2a.read_state(a2a.observation_recovery_name()).get("dirty"))
+            self.assertIn("alice|interrupted-expired", a2a._read_first_seen_unverified())
+            with mock.patch.object(a2a, "verified_chats", return_value=([], {}, {})), \
+                mock.patch.object(a2a, "_paged_events_relaxed", side_effect=paged), \
+                mock.patch.object(a2a, "my_chats", return_value={}), \
+                mock.patch.object(a2a, "seen_ids", return_value=set()):
+                with mock.patch.object(a2a.time, "time", return_value=start + 2 * a2a.HOLD_S):
+                    a2a.advance_cursor()
+                self.assertEqual(set(a2a._read_first_seen_unverified()), {"alice|interrupted-following"})
+                with mock.patch.object(a2a.time, "time", return_value=start + 3 * a2a.HOLD_S):
+                    a2a.advance_cursor()
+                self.assertEqual(a2a._read_first_seen_unverified(), {})
+                self.assertEqual(a2a.read_state(a2a.observation_cursor_name()).get("cursor"), "interrupted-following")
+
+    def test_interrupted_reset_clears_orphaned_observations_on_retry(self):
+        with mock.patch.object(a2a, "HOLD_OBSERVATIONS_MAX", 1), self.as_agent("alice"):
+            old = {"id": "reset-interrupted-old", "type": "chat.message", "correlation_id": "chat-old", "from_agent": "mallory"}
+            new = {"id": "reset-interrupted-new", "type": "chat.message", "correlation_id": "chat-new", "from_agent": "mallory"}
+            self.assertFalse(a2a._hold_expired(old))
+            a2a.write_state(a2a.inbox_cursor_name(), {})
+            a2a.write_state(a2a.observation_cursor_name(), {})
+            a2a.write_state(a2a.observation_recovery_name(), {"dirty": True, "reset": True})
+            with mock.patch.object(a2a, "verified_chats", return_value=([], {}, {})), \
+                mock.patch.object(a2a, "_paged_events_relaxed", return_value=[new]), \
+                mock.patch.object(a2a, "my_chats", return_value={}), \
+                mock.patch.object(a2a, "seen_ids", return_value=set()):
+                start = time.time()
+                with mock.patch.object(a2a.time, "time", return_value=start):
+                    a2a.advance_cursor()
+                self.assertEqual(set(a2a._read_first_seen_unverified()), {"alice|reset-interrupted-new"})
+                with mock.patch.object(a2a.time, "time", return_value=start + a2a.HOLD_S + 1):
+                    a2a.advance_cursor()
+                self.assertEqual(a2a._read_first_seen_unverified(), {})
+                self.assertEqual(a2a.read_state(a2a.observation_cursor_name()).get("cursor"), "reset-interrupted-new")
+
+    def test_concurrent_settlement_cannot_rewind_observation_progress(self):
+        prefix = {"id": "concurrent-prefix", "key": "concurrent-prefix", "type": "chat.message", "correlation_id": "chat-1", "from_agent": "carol"}
+        expired = {"id": "concurrent-expired", "type": "chat.message", "correlation_id": "chat-1", "from_agent": "mallory"}
+        tail = {"id": "concurrent-tail", "key": "concurrent-tail", "type": "chat.message", "correlation_id": "chat-1", "from_agent": "bob"}
+        rows = [prefix, expired, tail]
+        def paged(_filters, cursor, **_kwargs):
+            start = [row["id"] for row in rows].index(cursor) + 1 if cursor else 0
+            return iter(rows[start:])
+        with self.as_agent("alice"):
+            self.assertFalse(a2a._hold_expired(expired))
+            a_ready = threading.Event()
+            release_a = threading.Event()
+            original_settle = a2a._settle_observation
+            def paused_settle(event, *, inbox=False):
+                if threading.current_thread().name == "first" and event["id"] == prefix["id"] and not inbox:
+                    a_ready.set()
+                    self.assertTrue(release_a.wait(5))
+                return original_settle(event, inbox=inbox)
+            errors = []
+            def advance():
+                try:
+                    a2a.advance_cursor()
+                except Exception as exc:
+                    errors.append(exc)
+            with mock.patch.object(a2a.time, "time", return_value=time.time() + a2a.HOLD_S + 1), \
+                mock.patch.object(a2a, "verified_chats", return_value=([prefix, tail], {}, {})), \
+                mock.patch.object(a2a, "_paged_events_relaxed", side_effect=paged), \
+                mock.patch.object(a2a, "my_chats", return_value={"chat-1": {"routes": {"concurrent-tail": ["alice"]}, "left": []}}), \
+                mock.patch.object(a2a, "seen_ids", return_value={"concurrent-tail"}), \
+                mock.patch.object(a2a, "_settle_observation", side_effect=paused_settle):
+                first = threading.Thread(target=advance, name="first")
+                first.start()
+                self.assertTrue(a_ready.wait(5))
+                second = threading.Thread(target=advance)
+                second.start()
+                second.join(0.1)
+                self.assertTrue(second.is_alive(), "the second reader waits for the whole first transition")
+                release_a.set()
+                first.join(5)
+                second.join(5)
+                self.assertFalse(first.is_alive() or second.is_alive())
+            self.assertEqual(errors, [])
+            self.assertEqual(a2a.read_state(a2a.observation_cursor_name()).get("cursor"), "concurrent-tail")
+            self.assertEqual(a2a.read_state(a2a.inbox_cursor_name()).get("cursor"), "concurrent-tail")
+            self.assertEqual(a2a._read_first_seen_unverified(), {})
+
+    def test_concurrent_observation_writers_merge_under_the_state_lock(self):
+        root = Path(self.tmp.name)
+        script = (
+            "import os, sys; sys.path.insert(0, os.environ['A2A_MODULE_DIR']); import a2a; "
+            "start = int(os.environ['A2A_TEST_START']); "
+            "[a2a._hold_expired({'id': f'event-{start + i}'}) for i in range(25)]"
+        )
+        env = dict(os.environ, A2A_STATE_DIR=str(root), A2A_MODULE_DIR=str(Path(a2a.__file__).parent))
+        writers = [
+            subprocess.Popen([sys.executable, "-c", script], env={**env, "A2A_TEST_START": str(start)}, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            for start in (0, 100)
+        ]
+        for writer in writers:
+            stdout, stderr = writer.communicate(timeout=30)
+            self.assertEqual(writer.returncode, 0, stderr.decode() + stdout.decode())
+        state = a2a._read_first_seen_unverified()
+        self.assertEqual(len(state), 50, "neither writer loses the other's observations")
+        self.assertEqual(set(state), {f"{a2a.me()}|event-{index}" for index in list(range(25)) + list(range(100, 125))})
 
     def test_a_released_x25519_key_is_migrated_to_a_sealing_key_and_re_pinned(self):
         """Fixture from the keys release: a bare X25519 host-key, an announce
@@ -6099,6 +6610,133 @@ class SealedAuthorityTest(A2ACase):
         self.assertNotIn("\x1b", out)
         self.assertIn("mallory", out.replace("[2J", ""))
         del junk
+
+    def test_unreadable_events_rescans_when_the_relay_refuses_the_saved_cursor(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "before the reset")
+        cid = a2a.chat_events()[0]["correlation_id"]
+        self.run_cli("alice", "reply", cid, "damaged next")
+        damaged = next(e for e in self.ls.events if e["type"] == "chat.message")
+        damaged["body"] = "AAAA" + damaged["body"][4:]
+        a2a.write_state(a2a.inbox_cursor_name(), {"version": a2a.INBOX_CURSOR_VERSION, "cursor": "evt_reset_missing"})
+        self.assertIn(damaged["id"], [u["id"] for u in a2a.unreadable_events()], "a reset relay rescans instead of losing the error view")
+
+    def test_member_ledger_has_no_per_chat_relay_fan_out(self):
+        cids = [self.legacy_chat("alice", "bob", cid=f"chat-member-{i:02d}") for i in range(30)]
+        damaged = {cids[0]: [], cids[1]: []}
+        for cid, count in ((cids[0], 25), (cids[1], 3)):
+            for i in range(count):
+                event = self.append_chat("alice", "chat.message", cid, body=f"damaged {i}", at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), legacy=False)
+                damaged[cid].append(event["id"])
+        expected = {cid: a2a.unreadable_events(cid) for cid in cids}
+
+        a2a.snapshot_events()
+        self.addCleanup(a2a.release_events)
+        before = len(self.ls.listings)
+        book = a2a.ledger("bob")
+        listings = self.ls.listings[before:]
+
+        self.assertEqual(len(book["chats"]), len(cids))
+        actual = {chat["id"]: chat["unreadable"] for chat in book["chats"]}
+        self.assertEqual(actual, expected)
+        self.assertEqual([u["id"] for u in actual[cids[0]]], damaged[cids[0]][-a2a.UNREADABLE_LIMIT:])
+        self.assertEqual([u["id"] for u in actual[cids[1]]], damaged[cids[1]])
+        self.assertFalse(any("correlation_id" in args for args in listings))
+        room_listings = [args for args in listings if args.get("room") == a2a.ROOM_CHAT and "type" not in args]
+        self.assertEqual(len(room_listings), 1)
+
+    def test_stale_ledger_snapshot_does_not_reset_newer_cursors(self):
+        cid = self.legacy_chat("alice", "bob", cid="chat-stale-ledger")
+        with self.as_agent("bob"):
+            for cursor_name in (a2a.inbox_cursor_name(), a2a.observation_cursor_name()):
+                a2a.write_state(cursor_name, {"version": a2a.INBOX_CURSOR_VERSION, "cursor": "newer-than-snapshot"})
+            self.assertFalse(a2a._hold_expired({"id": "keep-observation"}))
+            with mock.patch.object(a2a, "_paged_events_relaxed", return_value=[]):
+                book = a2a.ledger("bob")
+            self.assertEqual([chat["id"] for chat in book["chats"]], [cid])
+            self.assertEqual(a2a.read_state(a2a.inbox_cursor_name()).get("cursor"), "newer-than-snapshot")
+            self.assertEqual(a2a.read_state(a2a.observation_cursor_name()).get("cursor"), "newer-than-snapshot")
+            self.assertIn("bob|keep-observation", a2a._read_first_seen_unverified())
+
+    def test_stale_ledger_does_not_readmit_settled_events(self):
+        with mock.patch.object(a2a, "HOLD_OBSERVATIONS_MAX", 1), self.as_agent("alice"):
+            cid = self.legacy_chat("alice", "bob", cid="chat-stale-settled")
+            old = self.append_chat("alice", "chat.message", cid, body="", legacy=False)
+            self.assertIn(old["id"], [u["id"] for u in a2a.unreadable_events(cid)])
+            a2a.snapshot_events()
+            self.addCleanup(a2a.release_events)
+            stale_room = a2a.list_events(room=a2a.ROOM_CHAT)
+            self.legacy_chat("alice", "bob", cid="chat-stale-tail")
+            tail = self.ls.events[-1]
+            self.assertNotIn(tail["id"], {event["id"] for event in stale_room})
+            stale_snapshot = a2a._EVENTS_SNAPSHOT
+            a2a.release_events()
+            start = time.time()
+            with mock.patch.object(a2a.time, "time", return_value=start + a2a.HOLD_S + 1):
+                a2a.advance_cursor()
+            self.assertEqual(a2a.read_state(a2a.observation_cursor_name()).get("cursor"), tail["id"])
+            self.assertEqual(a2a._read_first_seen_unverified(), {})
+            a2a._EVENTS_SNAPSHOT = stale_snapshot
+            a2a.ledger("alice")
+            self.assertEqual(a2a._read_first_seen_unverified(), {})
+            a2a.release_events()
+            new = self.append_chat("alice", "chat.message", cid, body="", legacy=False)
+            with mock.patch.object(a2a.time, "time", return_value=start + 2 * a2a.HOLD_S + 2):
+                a2a.ledger("alice")
+                self.assertEqual(set(a2a._read_first_seen_unverified()), {"alice|" + new["id"]})
+            with mock.patch.object(a2a.time, "time", return_value=start + 3 * a2a.HOLD_S + 3):
+                a2a.advance_cursor()
+                self.assertEqual(a2a._read_first_seen_unverified(), {})
+
+    def test_ledger_only_reader_recovers_after_a_relay_reset(self):
+        with mock.patch.object(a2a, "HOLD_OBSERVATIONS_MAX", 1), self.as_agent("alice"):
+            old_cid = self.legacy_chat("alice", "bob", cid="chat-before-reset")
+            old = self.append_chat("alice", "chat.message", old_cid, body="", legacy=False)
+            self.assertEqual([u["id"] for chat in a2a.ledger("alice")["chats"] for u in chat["unreadable"]], [old["id"]])
+            self.assertIn("alice|" + old["id"], a2a._read_first_seen_unverified())
+            self.ls.events[:] = [event for event in self.ls.events if event["room"] != a2a.ROOM_CHAT]
+            a2a._EVENTS_SNAPSHOT = None
+            new_cid = self.legacy_chat("alice", "bob", cid="chat-after-reset")
+            new = self.append_chat("alice", "chat.message", new_cid, body="", legacy=False)
+            self.assertEqual([u["id"] for chat in a2a.ledger("alice")["chats"] for u in chat["unreadable"]], [new["id"]])
+            self.assertEqual(set(a2a._read_first_seen_unverified()), {"alice|" + new["id"]})
+            with mock.patch.object(a2a.time, "time", return_value=time.time() + a2a.HOLD_S + 1):
+                self.assertEqual([u for chat in a2a.ledger("alice")["chats"] for u in chat["unreadable"]], [])
+            self.assertEqual(a2a._read_first_seen_unverified(), {})
+            self.assertEqual(a2a.read_state(a2a.observation_cursor_name()).get("cursor"), new["id"])
+
+    def test_reset_with_no_settled_prefix_keeps_the_fresh_error_view_visible(self):
+        with self.as_agent("alice"):
+            self.legacy_chat("alice", "bob", cid="chat-cursor-before-reset")
+            a2a.advance_cursor()
+            self.assertIsNotNone(a2a.read_state(a2a.observation_cursor_name()).get("cursor"))
+            a2a.write_state(a2a.inbox_cursor_name(), {})
+            self.ls.events[:] = [event for event in self.ls.events if event["room"] != a2a.ROOM_CHAT]
+            a2a._EVENTS_SNAPSHOT = None
+            fresh = self.ls._append({
+                "type": "chat.invite", "stream": a2a.STREAM, "room": a2a.ROOM_CHAT,
+                "from_agent": "mallory", "to_agent": "chat-reset-fresh", "correlation_id": "chat-reset-fresh",
+                "metadata": {"lifecycle": "hosted", "members": ["alice"]}, "body": "unsealed",
+            })
+            for _ in range(2):
+                self.assertIn(fresh["id"], [u["id"] for u in a2a.unreadable_events()])
+
+    def test_reset_without_a_settled_prefix_releases_orphaned_observations(self):
+        with mock.patch.object(a2a, "HOLD_OBSERVATIONS_MAX", 1), self.as_agent("alice"):
+            old = self.append_chat("alice", "chat.message", "chat-unverified-before-reset", body="", legacy=False)
+            self.assertIn(old["id"], [u["id"] for u in a2a.unreadable_events()])
+            self.assertIsNone(a2a.read_state(a2a.observation_cursor_name()).get("cursor"))
+            self.assertEqual(set(a2a._read_first_seen_unverified()), {"alice|" + old["id"]})
+            self.ls.events[:] = [event for event in self.ls.events if event["room"] != a2a.ROOM_CHAT]
+            a2a._EVENTS_SNAPSHOT = None
+            new_cid = self.legacy_chat("alice", "bob", cid="chat-prefixless-reset")
+            new = self.append_chat("alice", "chat.message", new_cid, body="", legacy=False)
+            self.assertEqual([u["id"] for chat in a2a.ledger("alice")["chats"] for u in chat["unreadable"]], [new["id"]])
+            self.assertEqual(set(a2a._read_first_seen_unverified()), {"alice|" + new["id"]})
+            with mock.patch.object(a2a.time, "time", return_value=time.time() + a2a.HOLD_S + 1):
+                a2a.advance_cursor()
+            self.assertEqual(a2a._read_first_seen_unverified(), {})
+            self.assertEqual(a2a.read_state(a2a.observation_cursor_name()).get("cursor"), new["id"])
 
     def test_a_verified_replay_is_not_reported_as_unreadable(self):
         """A relay may present an already-folded sealed box under a new row
@@ -7500,7 +8138,7 @@ class Presentation(unittest.TestCase):
             env = {"PATH": os.defpath, "HOME": root, "A2A_STATE_DIR": root + "/state", "A2A_MCP_URL": "http://127.0.0.1:1/mcp"}
             result = subprocess.run([sys.executable, a2a.__file__, "--version"], env=env, capture_output=True, text=True, timeout=5)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(result.stdout, "a2a 0.2.4\n")
+            self.assertEqual(result.stdout, "a2a 0.2.5\n")
             self.assertEqual(result.stderr, "")
             self.assertEqual(list(Path(root).iterdir()), [])
 

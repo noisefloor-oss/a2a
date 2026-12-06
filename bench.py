@@ -95,6 +95,7 @@ def bench_relay(profile: str = "3.10"):
 def reset_folds() -> None:
     a2a._PRESENCE_STATE_MEMO.update(derived=None, at=0.0)
     a2a._EVENTS_SNAPSHOT = None
+    a2a._FIRST_SEEN_UNVERIFIED = None
 
 
 def seed(ls, presence: int, chats: int, chat_events: int) -> None:
@@ -109,9 +110,13 @@ def seed(ls, presence: int, chats: int, chat_events: int) -> None:
              "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(n // 1000)),
              "type": kw.get("type", "agent.online"), "stream": kw.get("stream", "a2a"),
              "room": kw.get("room", "presence"), "from_agent": kw.get("from_agent", "claude-0001"),
-             "to_agent": None, "correlation_id": None, "status": "ready",
+             "to_agent": None, "correlation_id": kw.get("correlation_id"), "status": "ready",
              "body": "", "metadata": kw.get("metadata", {})}
         ls.events.append(e)
+        if e["type"] in a2a.CHAT_TYPES:
+            with open(a2a._key_path(a2a.LEGACY_IDS_NAME), "a") as fh:
+                fh.write(e["id"] + "\n")
+            a2a._LEGACY_IDS_CACHE.update(loaded=False)
         return e
 
     for i in range(presence):
@@ -146,9 +151,15 @@ def scenario_folds(n: int) -> None:
         a2a.handle_for_session("74300000-2222", "claude")
         record(f"presence-warm@{n}", total, time.perf_counter() - start,
                len(ls.listings) - before, WALL_BUDGETS[n], 40)
-        wall, pages = measure(ls, lambda: a2a.ledger("agent-0001"))
-        record(f"ledger-cold@{n}", total, wall, pages, WALL_BUDGETS[n], pages_budget(n))
-        wall, pages = measure(ls, lambda: a2a.ledger_index())
+        expected_chats = n // 40
+
+        def assert_chat_count(exported):
+            actual = len(exported["chats"])
+            assert actual == expected_chats, f"expected {expected_chats} exported chats, got {actual}"
+
+        wall, pages = measure(ls, lambda: assert_chat_count(a2a.ledger("claude-0001")))
+        record(f"ledger-cold@{n}", total, wall, pages, WALL_BUDGETS[n], pages_budget(n) + 2 * expected_chats)
+        wall, pages = measure(ls, lambda: assert_chat_count(a2a.ledger_index()))
         record(f"index@{n}", total, wall, pages, WALL_BUDGETS[n], pages_budget(n))
 
 
@@ -191,6 +202,30 @@ def scenario_courier_idle() -> None:
                note=f"heartbeats written={appends}; an idle scan writes at most one")
 
 
+def scenario_observation_backlog() -> None:
+    with bench_relay() as ls:
+        for index in range(a2a.HOLD_OBSERVATIONS_MAX):
+            ls.events.append({
+                "id": f"evt_{index + 1:06d}", "seq": index + 1,
+                "created_at": "2000-01-01T00:00:00Z", "type": "chat.message",
+                "stream": "a2a", "room": "chat", "from_agent": "mallory",
+                "to_agent": "chat-cold", "correlation_id": "chat-cold",
+                "status": "open", "body": "damaged", "metadata": {"lifecycle": "hosted"},
+            })
+
+        def read_backlog():
+            assert len(a2a.unreadable_events()) == a2a.UNREADABLE_LIMIT
+            assert len(a2a._read_first_seen_unverified()) == a2a.HOLD_OBSERVATIONS_MAX
+
+        with mock.patch.object(a2a, "me", return_value="bench"), \
+            mock.patch.object(a2a, "_paged_events_relaxed", return_value=ls.events), \
+            mock.patch.object(a2a, "verified_chats", return_value=([], {}, {})), \
+            mock.patch.object(a2a, "open_inner", return_value=({}, "damaged", None, None)):
+            wall, pages = measure(ls, read_backlog)
+        record("observations-cold@4000", len(ls.events), wall, pages, 4.0, 40,
+               note="bounded first observations persist in one merge, not one JSON rewrite per event")
+
+
 def scenario_budget_refusal() -> None:
     """The class that once delivered no mail: a fold that crosses its read
     budget must fail loudly, never resolve to an empty ledger."""
@@ -228,6 +263,7 @@ def main() -> int:
     if not QUICK:
         scenario_relay_profiles()
         scenario_courier_idle()
+    scenario_observation_backlog()
     scenario_budget_refusal()
     if args.as_json:
         print(json.dumps(RESULTS, indent=2))

@@ -21,10 +21,10 @@ lifecycle, 0013 draft preservation).
   `a2a ledger` exports in `docs/CONTRACT.md` are additive-only within a
   version; outside consumers build on them. Breaking changes require a new
   contract version, never a silent edit.
-- **One deliberate divergence from Deck's copy.** `test_a2a.py` differs
-  from Deck's tree in exactly one way: the two assertions that read Deck's
-  `deploy/mempalace/noisedeck-bootstrap` skip when that file is absent.
-  Keep the suite green in both trees and keep that the only difference.
+- **The standalone suite is authoritative.** Deck consumes the released A2A
+  client and no longer carries a duplicated client or Python test suite.
+  The bootstrap assertions skip when Deck's script is absent and pass in
+  both environments where that script exists.
 - **Read-path performance has standing budgets.** Before landing a change
   that touches the read paths, run `python3 bench.py --quick` (seconds).
   The full `bench.py` run belongs to the scheduled CI job, not per-PR
