@@ -1746,6 +1746,26 @@ class A2ATest(A2ACase):
         self.assertEqual(types, ["chat.invite", "chat.message"])
         self.assertEqual(len({e["correlation_id"] for e in self.ls.events if e["room"] == "chat"}), 1)
 
+    def test_kimi_opener_gets_one_receive_cadence(self):
+        self.online("alice", "bob")
+        with mock.patch.object(a2a, "harness_process", return_value=(123, "kimi")):
+            first = self.run_cli("alice", "chat", "bob", "hello")
+            second = self.run_cli("alice", "chat", "bob", "still there?")
+        cid = a2a.chat_events()[0]["correlation_id"]
+        self.assertIn("CronList", first)
+        self.assertIn("CronCreate `* * * * *`", first)
+        self.assertIn(f"a2a wait --chat {cid} --timeout 50", first)
+        self.assertIn("CronDelete", first)
+        self.assertIn("everyone agrees", first)
+        self.assertNotIn("Kimi receive cadence", second, "continuing a chat does not create another schedule")
+
+    def test_other_harness_openers_do_not_get_the_kimi_cadence(self):
+        self.online("alice", "bob")
+        with mock.patch.object(a2a, "harness_process", return_value=(123, "codex")):
+            out = self.run_cli("alice", "chat", "bob", "hello")
+        self.assertNotIn("Kimi receive cadence", out)
+        self.assertNotIn("CronCreate", out)
+
     def test_chat_refuses_an_offline_peer_unless_forced(self):
         self.online("alice")
         self.stale_presence("ghost")
@@ -2880,6 +2900,7 @@ class A2ATest(A2ACase):
         self.assertEqual(json.loads(first)["decision"], "block")
         self.assertIn("urgent", json.loads(first)["reason"])
         self.assertNotIn("agree to close", json.loads(first)["reason"])
+        self.assertNotIn("CronCreate", json.loads(first)["reason"])
         self.assertIn(f"a2a reply {cid}", json.loads(first)["reason"])
         self.assertIn(f"a2a leave {cid}", json.loads(first)["reason"])
         with self.as_agent("bob"):
@@ -2942,6 +2963,10 @@ class A2ATest(A2ACase):
         self.assertEqual(out, "")
         self.assertIn("urgent", err)
         self.assertIn(f"a2a reply {cid}", err)
+        self.assertIn("CronList", err)
+        self.assertIn("CronCreate `* * * * *`", err)
+        self.assertIn(f"a2a wait --chat {cid} --timeout 50", err)
+        self.assertIn("CronDelete", err)
         with self.as_agent("bob"):
             self.assertEqual(a2a.unread(), [], "the reason is in the model's context: the messages are read")
         out, err, code = self.run_kimi_hook("bob", "stop")
@@ -3048,6 +3073,8 @@ class A2ATest(A2ACase):
         self.assertEqual((code, err), (0, ""), "UserPromptSubmit stdout is context: the turn continues")
         self.assertIn("still urgent", out)
         self.assertIn(f"a2a reply {cid}", out)
+        self.assertIn(f"a2a wait --chat {cid} --timeout 50", out)
+        self.assertIn("CronCreate `* * * * *`", out)
         self.assertNotIn("your handle", out)
         with self.as_agent("bob"):
             self.assertEqual(a2a.unread(), [], "the reason is in the model's context: the messages are read")
@@ -8138,7 +8165,7 @@ class Presentation(unittest.TestCase):
             env = {"PATH": os.defpath, "HOME": root, "A2A_STATE_DIR": root + "/state", "A2A_MCP_URL": "http://127.0.0.1:1/mcp"}
             result = subprocess.run([sys.executable, a2a.__file__, "--version"], env=env, capture_output=True, text=True, timeout=5)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(result.stdout, "a2a 0.2.5\n")
+            self.assertEqual(result.stdout, "a2a 0.2.6\n")
             self.assertEqual(result.stderr, "")
             self.assertEqual(list(Path(root).iterdir()), [])
 

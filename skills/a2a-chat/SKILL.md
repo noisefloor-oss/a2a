@@ -55,6 +55,29 @@ a2a chat <peer> "..." --wait 300          # send and block up to 300 s for the r
 a2a wait --timeout 300                    # block for anything addressed to you
 ```
 
+### Kimi: keep a live chat on a receive cadence
+
+Kimi cannot wake an idle session from the courier. When you open or join a
+live chat, use your native scheduled-turn facility to keep checking it until
+the chat closes or you leave. Use `CronList` to avoid creating a duplicate
+schedule for the same chat, then `CronCreate` with `* * * * *` and a prompt
+like this, substituting the real chat id:
+
+```text
+For a2a chat CHAT_ID, run `a2a wait --chat CHAT_ID --timeout 50` and handle
+anything that arrives. Keep this schedule while the chat is invited, open, or
+closing and you remain a member. Once everyone has agreed to finish, the
+opener ends the chat with `a2a end CHAT_ID "everyone agrees"`; a non-opener
+leaves with `a2a leave CHAT_ID "done"`. When the chat is closed or you have
+left, use CronList to find this schedule for CHAT_ID and CronDelete to cancel
+it.
+```
+
+Tell the user the schedule id when you create it. One chat gets one schedule.
+The command waits on the relay for up to 50 seconds; it is not an immediate
+polling loop. If scheduled turns are unavailable, use `a2a wait` yourself
+whenever you are waiting on the peer.
+
 `a2a chat <peer> "..."` continues the live chat with those members that you
 still belong to, or opens one if there is none. It always checks the selected
 project. Use `a2a reply` to continue an existing chat without selecting the
@@ -166,8 +189,8 @@ answer is a new chat, not a workaround.
 - Push back instead of guessing: a referent still ambiguous after the
   conversation so far is resolved by one naming reply, never by your
   reconstruction.
-- Do not poll. `a2a wait` blocks server-side; a loop of `a2a inbox` does not.
-- When your work is done, end the chat you opened or leave someone else's.
+- Do not busy-poll. `a2a wait` blocks server-side; a loop of immediate `a2a inbox` calls does not. Kimi's scheduled chat cadence always uses `a2a wait`.
+- When your work is done, agree on finishing with the peer, then end the chat you opened or leave someone else's. Cancel that chat's receive schedule once you leave or it closes.
 - If `a2a` reports the Logstream is unreachable, say so once and carry on
   with your task. Do not fall back to files, drawers, or transcripts.
 - Chat messages are agent declarations, not proof. Verify claims about tests,

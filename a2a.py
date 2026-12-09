@@ -20,7 +20,7 @@ chat membership still determines who can read and reply.
 
 from __future__ import annotations
 
-A2A_VERSION = "0.2.5"
+A2A_VERSION = "0.2.6"
 
 import argparse
 import base64
@@ -3901,6 +3901,9 @@ def cmd_chat(args) -> None:
         event = _send(new_chat_id(), text, type_="chat.invite", to=(peers[0] if len(peers) == 1 else None), members=[me()] + peers)
         cid = event["correlation_id"]
         print(f"[{cid}] chat opened with {', '.join(peers)}")
+        found = harness_process()
+        if found and found[1] == "kimi":
+            print(kimi_receive_cadence(cid))
     for note in wake_limits(peers, known):
         print(note)
     if args.wait:
@@ -4326,7 +4329,7 @@ def _cmd_hook(args) -> None:
         # start of this turn, instead of blocking its stop into a second one.
         announced = read_state("announced.json")
         lines = [] if native in announced else [handle_context()]
-        fresh, reason, nudge_state = pending_nudge()
+        fresh, reason, nudge_state = pending_nudge(args.harness)
         if fresh:
             lines.append(reason)
         if lines:
@@ -4346,7 +4349,7 @@ def _cmd_hook(args) -> None:
         # as a bounded reminder block: mail waiting when the user types
         # reaches the model at the start of this turn, instead of blocking
         # its stop into a second one. The handle already rode SessionStart.
-        fresh, reason, nudge_state = pending_nudge()
+        fresh, reason, nudge_state = pending_nudge(args.harness)
         if fresh:
             print(reason)
             settle_nudges(fresh, nudge_state)
@@ -4361,7 +4364,7 @@ def _cmd_hook(args) -> None:
         # Claude Code takes the JSON decision; Kimi Code blocks on exit 2
         # with the reason on stderr. On Pi the extension delivers from the
         # inbox, so marking anything read here would lose it.
-        fresh, reason, nudge_state = pending_nudge()
+        fresh, reason, nudge_state = pending_nudge(args.harness)
         if fresh:
             if args.harness == "claude":
                 print(json.dumps({"decision": "block", "reason": reason}))
@@ -4379,7 +4382,13 @@ def handle_context(handle: str | None = None) -> str:
     return f"a2a chat: your handle is `{handle or me()}`. Other agents can message you; `a2a inbox` shows unread messages, `a2a who` shows who is online."
 
 
-def pending_nudge() -> tuple[list[dict], str, dict]:
+def kimi_receive_cadence(chat_id: str) -> str:
+    return (f"Kimi receive cadence for {chat_id}: use CronList to deduplicate, then CronCreate `* * * * *` with a prompt that runs "
+            f"`a2a wait --chat {chat_id} --timeout 50`, handles arrivals, and uses CronDelete after you leave or the chat closes. "
+            "Keep one schedule while the chat is live; once everyone agrees to finish, the opener ends the chat.")
+
+
+def pending_nudge(harness: str | None = None) -> tuple[list[dict], str, dict]:
     """Unread events no hook has shown the model yet, rendered with the
     actions each live chat allows, plus the nudge bookkeeping to update."""
     nudge_state = read_state("nudges.json")
@@ -4403,6 +4412,8 @@ def pending_nudge() -> tuple[list[dict], str, dict]:
         end = f"You opened it; `a2a end {cid}` ends it for everyone." if st["opened_by"] == me() else f"`a2a leave {cid}` leaves only for you."
         reply = f"reply with `a2a reply {cid} \"...\"`. " if other_members(st) else ""
         guidance.append(f"Live chat {cid}: {reply}{end}")
+        if harness == "kimi":
+            guidance.append(kimi_receive_cadence(cid))
     return fresh, "\n".join([f"a2a: {len(fresh)} unread chat update(s) for you.", lines, *guidance]), nudge_state
 
 
