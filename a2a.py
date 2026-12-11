@@ -20,7 +20,7 @@ chat membership still determines who can read and reply.
 
 from __future__ import annotations
 
-A2A_VERSION = "0.2.6"
+A2A_VERSION = "0.2.7"
 
 import argparse
 import base64
@@ -28,6 +28,7 @@ import calendar
 import contextlib
 import hashlib
 import fcntl
+import functools
 import json
 import math
 import os
@@ -1317,8 +1318,9 @@ def harness_of_pid(pid: int) -> str | None:
     return None
 
 
+@functools.lru_cache(maxsize=1)
 def harness_process() -> tuple[int, str] | None:
-    """The nearest ancestor that is a known harness: (pid, harness name)."""
+    """The nearest ancestor that is a known harness, stable within one process."""
     for pid, _ in _ancestry():
         harness = harness_of_pid(pid)
         if harness:
@@ -1582,6 +1584,7 @@ def roster(max_age_s: int = PRESENCE_TTL_S) -> dict[str, dict]:
         elif who:
             claimed[who] = (event, fields)
     result: dict[str, dict] = {}
+    scan_at_by_handle: dict[str, float] = {}
     scan_labels: dict[tuple[str, str], tuple[float, str]] = {}
     scan_projects: dict[tuple[str, str], tuple[float, str, str]] = {}
     for scan, fields in scans.values():
@@ -1591,6 +1594,7 @@ def roster(max_age_s: int = PRESENCE_TTL_S) -> dict[str, dict]:
         for agent in _scan_agents(fields, True):
             if placed.get(agent["handle"]) != fields["host"]:
                 continue  # a scan names the agents on its host, not another host's
+            scan_at_by_handle[agent["handle"]] = fields["at"]
             result[agent["handle"]] = dict(agent, state="online", seen=scan["created_at"], age_s=age, via="courier")
             session = agent.get("deck_session")
             if isinstance(session, str) and session and "display_name" in agent:
@@ -1602,7 +1606,8 @@ def roster(max_age_s: int = PRESENCE_TTL_S) -> dict[str, dict]:
         if age > max_age_s:
             continue
         if event["type"] == "agent.offline":
-            result.pop(handle, None)
+            if scan_at_by_handle.get(handle, 0) <= fields["at"]:
+                result.pop(handle, None)
             continue
         meta = {k: v for k, v in fields.items() if k not in ("at", "nonce")}
         meta.update(state=event["type"].split(".", 1)[1], seen=event["created_at"], age_s=age, via="hook")

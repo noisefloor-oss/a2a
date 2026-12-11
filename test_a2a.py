@@ -488,6 +488,7 @@ class A2ACase(unittest.TestCase):
     def setUp(self):
         if not HAVE_NACL:
             self.skipTest("PyNaCl is not installed for this interpreter; every chat body is sealed, so nothing here can run")
+        a2a.harness_process.cache_clear()
         a2a._FIRST_SEEN_UNVERIFIED = None
         self.ls = FakeLogstream()
         self.tmp = tempfile.TemporaryDirectory()
@@ -3033,6 +3034,22 @@ class A2ATest(A2ACase):
         self.assertEqual((code, out, err), (0, "", ""), "the same session hears its handle once")
         out, err, code = self.run_kimi_hook("bob", "prompt", '{"session_id": "thread-2"}')
         self.assertIn("your handle is `bob`", out, "a new native session is told again")
+
+    def test_kimi_prompt_hook_discovers_harness_once(self):
+        handle = f"kimi-{self.deck_session[:4]}"
+        self.online("alice", handle)
+        self.run_cli("alice", "chat", handle, "urgent")
+        a2a.harness_process.cache_clear()
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"A2A_HANDLE": ""}), \
+                mock.patch.object(a2a, "_ancestry", return_value=[(123, "kimi")]) as ancestry, \
+                mock.patch.object(a2a, "harness_of_pid", return_value="kimi"), \
+                mock.patch.object(a2a, "_pane_for", return_value={}), \
+                mock.patch.object(a2a, "courier_ensure"), \
+                mock.patch.object(sys, "stdin", io.StringIO("{}")), redirect_stdout(out):
+            a2a.main(["hook", "prompt", "--harness", "kimi"])
+        self.assertIn("urgent", out.getvalue())
+        self.assertEqual(ancestry.call_count, 1)
 
     def test_kimi_prompt_hook_keeps_the_marker_of_a_long_lived_session(self):
         self.online("bob")
@@ -5620,6 +5637,24 @@ class SealedAuthorityTest(A2ACase):
         self.assertNotIn(invite["id"], again, "acknowledged for real: never pasted again")
         self.assertFalse(any(i["event"] == invite["id"] and i["to"] == "bob" for i in state["pending"].values()))
 
+    def test_an_offline_hook_retracts_only_presence_it_postdates(self):
+        with mock.patch.object(a2a.time, "time", return_value=100.0):
+            self.presence("bob", kind="agent.offline")
+        with mock.patch.object(a2a.time, "time", return_value=120.0):
+            with self.as_agent(a2a.courier_id()):
+                a2a.append("courier.scan", a2a.ROOM_PRESENCE, metadata=a2a.signed_presence(
+                    "courier.scan", {"host": "hostA", "agents": [{"handle": "bob", "harness": "codex", "host": "hostA", "pane": {"socket": "/s", "pane": "%1"}}]}))
+        with mock.patch.object(a2a.time, "time", return_value=121.0), mock.patch.object(a2a, "_age", return_value=1):
+            self.assertEqual(a2a.roster()["bob"]["state"], "online")
+        with mock.patch.object(a2a.time, "time", return_value=120.0):
+            self.presence("bob", kind="agent.offline")
+        with mock.patch.object(a2a.time, "time", return_value=121.0), mock.patch.object(a2a, "_age", return_value=1):
+            self.assertNotIn("bob", a2a.roster(), "an equal signed moment retracts presence even when it arrives after the scan")
+        with mock.patch.object(a2a.time, "time", return_value=150.0):
+            self.presence("bob", kind="agent.offline")
+        with mock.patch.object(a2a.time, "time", return_value=151.0), mock.patch.object(a2a, "_age", return_value=1):
+            self.assertNotIn("bob", a2a.roster())
+
     def test_unverified_presence_supplies_no_delivery_coordinates(self):
         """The courier queues to the native session presence names, so only
         presence this host's key vouched for names one: a claim that bob sits in
@@ -8165,7 +8200,7 @@ class Presentation(unittest.TestCase):
             env = {"PATH": os.defpath, "HOME": root, "A2A_STATE_DIR": root + "/state", "A2A_MCP_URL": "http://127.0.0.1:1/mcp"}
             result = subprocess.run([sys.executable, a2a.__file__, "--version"], env=env, capture_output=True, text=True, timeout=5)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(result.stdout, "a2a 0.2.6\n")
+            self.assertEqual(result.stdout, "a2a 0.2.7\n")
             self.assertEqual(result.stderr, "")
             self.assertEqual(list(Path(root).iterdir()), [])
 
