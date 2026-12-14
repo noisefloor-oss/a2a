@@ -20,7 +20,7 @@ chat membership still determines who can read and reply.
 
 from __future__ import annotations
 
-A2A_VERSION = "0.2.7"
+A2A_VERSION = "0.2.8"
 
 import argparse
 import base64
@@ -350,22 +350,25 @@ PAGE = 500
 # on-disk mirror below. Long-running loops never enable it — the
 # courier's and wait's whole job is seeing what arrives next.
 _EVENTS_SNAPSHOT: dict | None = None
+_VERIFIED_CHATS_SNAPSHOT: dict | None = None
 # The derived placement state serves one derivation per snapshot; see the
 # derived presence state section below.
 _PRESENCE_STATE_MEMO: dict = {"derived": None, "at": 0.0}
 
 
 def snapshot_events() -> None:
-    """List each room once until release_events; for one-shot reads."""
-    global _EVENTS_SNAPSHOT
+    """List and verify each room once until release_events; for one-shot reads."""
+    global _EVENTS_SNAPSHOT, _VERIFIED_CHATS_SNAPSHOT
     _EVENTS_SNAPSHOT = {}
+    _VERIFIED_CHATS_SNAPSHOT = {}
     _PRESENCE_STATE_MEMO.update(derived=None, at=0.0)
 
 
 def release_events() -> None:
     """Read live again."""
-    global _EVENTS_SNAPSHOT
+    global _EVENTS_SNAPSHOT, _VERIFIED_CHATS_SNAPSHOT
     _EVENTS_SNAPSHOT = None
+    _VERIFIED_CHATS_SNAPSHOT = None
     _PRESENCE_STATE_MEMO.update(derived=None, at=0.0)
 
 
@@ -2746,6 +2749,9 @@ def _record_chat_hosts(fixed: dict[str, set[str]]) -> None:
 
 
 def verified_chats(chat_id: str | None = None, events: list[dict] | None = None) -> tuple[list[dict], dict[str, set[str] | None], dict[str, dict[str, str]]]:
+    memoize = events is None and _VERIFIED_CHATS_SNAPSHOT is not None
+    if memoize and chat_id in _VERIFIED_CHATS_SNAPSHOT:
+        return _VERIFIED_CHATS_SNAPSHOT[chat_id]
     if events is None:
         events = list_events(room=ROOM_CHAT, correlation_id=chat_id) if chat_id else list_events(room=ROOM_CHAT)
     # Per chat: the two hosts its opening box named, and the host each
@@ -2877,7 +2883,10 @@ def verified_chats(chat_id: str | None = None, events: list[dict] | None = None)
         # ciphertext: a sealed message of nothing is inert, and the
         # opened text rides with the event as `text`.
         out.append(dict(e, text=text if isinstance(text, str) else "", key=key, sealed_by=inner.get("from_fp"), after=list(inner.get("after") or [])))
-    return out, chat_hosts, handle_host
+    result = out, chat_hosts, handle_host
+    if memoize:
+        _VERIFIED_CHATS_SNAPSHOT[chat_id] = result
+    return result
 
 
 def chat_state(events: list[dict]) -> dict:
@@ -3177,12 +3186,19 @@ def seen_ids(*, for_delivery: bool = False) -> set[str]:
     seen = set()
     verified, _, bindings = verified_chats()
     index = scope_index(verified)
-    for a in verified_acks(list_events(room=ROOM_CHAT, type="event.ack"), bindings):
+    handle = me()
+    events = list_events(room=ROOM_CHAT, type="event.ack")
+    candidates = []
+    for a in events:
+        writer = a.get("from_agent") or ""
+        if writer == handle or (for_delivery and writer.startswith("courier@") and courier_ack_recipient(a) == handle):
+            candidates.append(a)
+    for a in verified_acks(candidates, bindings):
         writer = a.get("from_agent") or ""
         target = ack_target(a, index)
-        if writer == me():
+        if writer == handle:
             seen.add(target)
-        elif for_delivery and writer.startswith("courier@") and a.get("status") == "ready" and courier_ack_recipient(a) == me():
+        elif for_delivery and writer.startswith("courier@") and a.get("status") == "ready" and courier_ack_recipient(a) == handle:
             seen.add(target)
     return seen
 

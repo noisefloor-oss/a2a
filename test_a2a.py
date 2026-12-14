@@ -340,6 +340,30 @@ class EventsSnapshot(unittest.TestCase):
             a2a.list_events(room=a2a.ROOM_CHAT)
             self.assertEqual(rpc.call_count, 2)
 
+    def test_snapshot_verifies_each_chat_scope_once(self):
+        with mock.patch.object(a2a, "list_events", return_value=[]) as listing, \
+                mock.patch.object(a2a, "recorded_chat_hosts", return_value={}), \
+                mock.patch.object(a2a, "authenticated_hosts", return_value={}), \
+                mock.patch.object(a2a, "_record_chat_hosts"):
+            a2a.snapshot_events()
+            a2a.verified_chats()
+            a2a.verified_chats()
+            a2a.verified_chats("chat-1")
+            a2a.verified_chats("chat-1")
+            self.assertEqual(listing.call_count, 2)
+            a2a.release_events()
+            a2a.verified_chats()
+            self.assertEqual(listing.call_count, 3)
+
+    def test_no_snapshot_repeats_chat_verification(self):
+        with mock.patch.object(a2a, "list_events", return_value=[]) as listing, \
+                mock.patch.object(a2a, "recorded_chat_hosts", return_value={}), \
+                mock.patch.object(a2a, "authenticated_hosts", return_value={}), \
+                mock.patch.object(a2a, "_record_chat_hosts"):
+            a2a.verified_chats()
+            a2a.verified_chats()
+            self.assertEqual(listing.call_count, 2)
+
     def test_release_reads_fresh(self):
         with mock.patch.object(a2a, "_rpc", return_value={"events": []}) as rpc:
             a2a.snapshot_events()
@@ -7415,6 +7439,22 @@ class SealedAuthorityTest(A2ACase):
         self.assertEqual(a2a.all_chats()[cid]["members"], ["alice", "far"])
         self.assertEqual(cid, a2a.chat_id_for(fp_a, next(e for e in self.ls.events if e["type"] == "chat.invite" and e["from_agent"] == "alice")["metadata"]["enc"]["eid"]))
 
+    def test_seen_ids_verifies_only_acknowledgements_that_can_count(self):
+        events = [
+            {"id": "own", "type": "event.ack", "from_agent": "alice"},
+            {"id": "other", "type": "event.ack", "from_agent": "bob"},
+            {"id": "courier-mine", "type": "event.ack", "from_agent": "courier@hostA"},
+            {"id": "courier-other", "type": "event.ack", "from_agent": "courier@hostA"},
+        ]
+        recipients = {"courier-mine": "alice", "courier-other": "bob"}
+        with self.as_agent("alice"), \
+                mock.patch.object(a2a, "verified_chats", return_value=([], {}, {})), \
+                mock.patch.object(a2a, "list_events", return_value=events), \
+                mock.patch.object(a2a, "courier_ack_recipient", side_effect=lambda a: recipients.get(a["id"])), \
+                mock.patch.object(a2a, "verified_acks", return_value=[]) as verified:
+            a2a.seen_ids(for_delivery=True)
+        self.assertEqual([a["id"] for a in verified.call_args.args[0]], ["own", "courier-mine"])
+
     def test_an_acknowledgement_is_scoped_to_its_chat_and_key(self):
         """bob acknowledged alice's local invite. A pinned third host's own
         invitation in another chat, carrying that box's id in the clear,
@@ -8200,7 +8240,7 @@ class Presentation(unittest.TestCase):
             env = {"PATH": os.defpath, "HOME": root, "A2A_STATE_DIR": root + "/state", "A2A_MCP_URL": "http://127.0.0.1:1/mcp"}
             result = subprocess.run([sys.executable, a2a.__file__, "--version"], env=env, capture_output=True, text=True, timeout=5)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(result.stdout, "a2a 0.2.7\n")
+            self.assertEqual(result.stdout, "a2a 0.2.8\n")
             self.assertEqual(result.stderr, "")
             self.assertEqual(list(Path(root).iterdir()), [])
 
