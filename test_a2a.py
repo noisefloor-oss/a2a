@@ -1771,24 +1771,23 @@ class A2ATest(A2ACase):
         self.assertEqual(types, ["chat.invite", "chat.message"])
         self.assertEqual(len({e["correlation_id"] for e in self.ls.events if e["room"] == "chat"}), 1)
 
-    def test_kimi_opener_gets_one_receive_cadence(self):
+    def test_kimi_opener_gets_one_session_receiver(self):
         self.online("alice", "bob")
         with mock.patch.object(a2a, "harness_process", return_value=(123, "kimi")):
             first = self.run_cli("alice", "chat", "bob", "hello")
             second = self.run_cli("alice", "chat", "bob", "still there?")
-        cid = a2a.chat_events()[0]["correlation_id"]
-        self.assertIn("CronList", first)
-        self.assertIn("CronCreate `* * * * *`", first)
-        self.assertIn(f"a2a wait --chat {cid} --timeout 50", first)
-        self.assertIn("CronDelete", first)
-        self.assertIn("everyone agrees", first)
-        self.assertNotIn("Kimi receive cadence", second, "continuing a chat does not create another schedule")
+        self.assertEqual(first.count("a2a wait --notify"), 1)
+        self.assertIn("TaskList", first)
+        self.assertIn("run_in_background=true", first)
+        self.assertIn("disable_timeout=true", first)
+        self.assertNotIn("CronCreate", first)
+        self.assertNotIn("--notify", second)
 
-    def test_other_harness_openers_do_not_get_the_kimi_cadence(self):
+    def test_other_harness_openers_do_not_get_the_kimi_receiver(self):
         self.online("alice", "bob")
         with mock.patch.object(a2a, "harness_process", return_value=(123, "codex")):
             out = self.run_cli("alice", "chat", "bob", "hello")
-        self.assertNotIn("Kimi receive cadence", out)
+        self.assertNotIn("--notify", out)
         self.assertNotIn("CronCreate", out)
 
     def test_chat_refuses_an_offline_peer_unless_forced(self):
@@ -2002,6 +2001,99 @@ class A2ATest(A2ACase):
         self.assertEqual(a2a.all_chats()[cid]["state"], "closing")
         self.append_chat("bob", "chat.closed", cid, at="2026-09-05T01:10:00Z")
         self.assertEqual(a2a.all_chats()[cid]["close_cause"], "forced")
+
+    def test_notify_wakes_without_disclosing_or_acknowledging_mail(self):
+        self.online("alice", "bob")
+        for text in ("first invitation", "second message"):
+            self.run_cli("alice", "chat", "bob", text)
+            before = list(self.ls.events)
+            with mock.patch.object(a2a, "wait_events", side_effect=AssertionError("already pending")):
+                notice = self.run_cli("bob", "wait", "--notify")
+            self.assertIn("a2a inbox", notice)
+            self.assertNotIn(text, notice)
+            self.assertNotIn("alice", notice)
+            self.assertEqual(before, self.ls.events)
+            self.assertIsNone(a2a._EVENTS_SNAPSHOT)
+            self.assertIn(text, self.run_cli("bob", "inbox"))
+            self.assertIn("no unread", self.run_cli("bob", "inbox"))
+
+    def test_inbox_after_notify_verifies_once_per_phase_and_commits_receipts(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "wake")
+        invite = self.ls.events[-1]["id"]
+        self.run_cli("bob", "wait", "--notify")
+        with mock.patch.object(a2a, "_record_chat_hosts", wraps=a2a._record_chat_hosts) as folds:
+            self.assertIn("wake", self.run_cli("bob", "inbox"))
+        self.assertEqual(folds.call_count, 2, "display and cursor advancement each verify once")
+        self.assertEqual(read_cursor(self), invite)
+        self.assertIsNone(a2a._EVENTS_SNAPSHOT)
+        with mock.patch.object(a2a, "unread", side_effect=a2a.LogstreamError("offline")):
+            with self.assertRaisesRegex(SystemExit, "offline"):
+                self.run_cli("bob", "inbox")
+        self.assertIsNone(a2a._EVENTS_SNAPSHOT)
+
+    def test_notify_rescans_after_downtime_reset_and_quiet_timeout(self):
+        self.online("alice", "bob")
+        calls = []
+
+        def wait(timeout_ms, **filters):
+            self.assertIsNone(a2a._EVENTS_SNAPSHOT)
+            calls.append(filters)
+            if len(calls) == 1:
+                raise a2a.LogstreamError("connection refused")
+            if len(calls) == 2:
+                raise a2a.LogstreamError("mempalace_event_wait: since_event_id 'evt_dead' not found")
+            if len(calls) == 3:
+                return []
+            if len(calls) == 4:
+                self.run_cli("alice", "chat", "bob", "after reconnect")
+                return [self.ls.events[-1]]
+            self.fail("the arrival should wake the receiver")
+
+        with mock.patch.object(a2a, "wait_events", side_effect=wait), mock.patch.object(a2a.time, "sleep"):
+            self.assertIn("a2a inbox", self.run_cli("bob", "wait", "--notify"))
+        self.assertIn("after reconnect", self.run_cli("bob", "inbox"))
+
+    def test_notify_covers_startup_gap_and_rejects_a_duplicate(self):
+        self.online("alice", "bob", "carol")
+        self.run_cli("alice", "chat", "carol", "unrelated")
+        tip = self.ls.events[-1]["id"]
+        real_wait = a2a.wait_events
+
+        def wait(timeout_ms, **filters):
+            self.assertEqual(filters["since_event_id"], tip)
+            with self.assertRaisesRegex(SystemExit, "already running"):
+                self.run_cli("bob", "wait", "--notify")
+            self.run_cli("alice", "chat", "bob", "during startup")
+            return real_wait(timeout_ms, **filters)
+
+        with mock.patch.object(a2a, "wait_events", side_effect=wait):
+            self.assertIn("a2a inbox", self.run_cli("bob", "wait", "--notify"))
+        self.assertIn("during startup", self.run_cli("bob", "inbox"))
+
+    def test_notify_releases_lock_if_kimi_exits_before_watch_starts(self):
+        with mock.patch.object(a2a, "harness_process", return_value=(123, "kimi")), \
+                mock.patch.object(a2a, "process_start_time", return_value=None), \
+                mock.patch.object(a2a, "_wait_for_unread") as wait:
+            with self.assertRaisesRegex(SystemExit, "Kimi owner"):
+                self.run_cli("bob", "wait", "--notify")
+            wait.assert_not_called()
+            with mock.patch.object(a2a, "harness_process", return_value=None):
+                self.run_cli("bob", "wait", "--notify")
+            wait.assert_called_once_with()
+
+    def test_notify_owner_watch_stops_on_exit_or_pid_reuse(self):
+        for current in (None, "later"):
+            done = mock.Mock()
+            done.wait.side_effect = [False, True]
+            with mock.patch.object(a2a, "process_start_time", return_value=current), mock.patch.object(a2a.os, "_exit") as exit_process:
+                a2a._watch_kimi_owner(123, "original", done)
+                exit_process.assert_called_once_with(0)
+
+    def test_notify_rejects_chat_and_timeout(self):
+        for args in (("--timeout", "0"), ("--chat", "chat-123")):
+            with self.assertRaisesRegex(SystemExit, "omit --chat and --timeout"):
+                self.run_cli("bob", "wait", "--notify", *args)
 
     def test_wait_does_not_spin_on_traffic_that_is_not_mine(self):
         self.online("alice", "bob", "carol", "dave")
@@ -2988,10 +3080,8 @@ class A2ATest(A2ACase):
         self.assertEqual(out, "")
         self.assertIn("urgent", err)
         self.assertIn(f"a2a reply {cid}", err)
-        self.assertIn("CronList", err)
-        self.assertIn("CronCreate `* * * * *`", err)
-        self.assertIn(f"a2a wait --chat {cid} --timeout 50", err)
-        self.assertIn("CronDelete", err)
+        self.assertIn("a2a wait --notify", err)
+        self.assertNotIn("CronCreate", err)
         with self.as_agent("bob"):
             self.assertEqual(a2a.unread(), [], "the reason is in the model's context: the messages are read")
         out, err, code = self.run_kimi_hook("bob", "stop")
@@ -3053,9 +3143,12 @@ class A2ATest(A2ACase):
         out, err, code = self.run_kimi_hook("bob", "prompt", '{"session_id": "thread-1"}')
         self.assertEqual((code, err), (0, ""))
         self.assertIn("your handle is `bob`", out)
+        self.assertIn("a2a wait --notify", out, "arm before any invitation")
         self.assertNotIn("hookSpecificOutput", out, "Claude's envelope shape never reaches Kimi's context")
         out, err, code = self.run_kimi_hook("bob", "prompt", '{"session_id": "thread-1"}')
-        self.assertEqual((code, out, err), (0, "", ""), "the same session hears its handle once")
+        self.assertEqual((code, err), (0, ""))
+        self.assertNotIn("your handle", out)
+        self.assertIn("a2a wait --notify", out, "an existing session can recover a missing receiver")
         out, err, code = self.run_kimi_hook("bob", "prompt", '{"session_id": "thread-2"}')
         self.assertIn("your handle is `bob`", out, "a new native session is told again")
 
@@ -3083,11 +3176,11 @@ class A2ATest(A2ACase):
         eight_days = now + 8 * 86400
         with mock.patch.object(a2a.time, "time", return_value=eight_days):
             out, _, _ = self.run_kimi_hook("bob", "prompt", '{"session_id": "thread-A"}')
-            self.assertEqual(out, "", "a session still prompting is not told again")
+            self.assertNotIn("your handle", out)
             out, _, _ = self.run_kimi_hook("bob", "prompt", '{"session_id": "thread-B"}')
             self.assertIn("your handle is `bob`", out, "a new session is told")
             out, _, _ = self.run_kimi_hook("bob", "prompt", '{"session_id": "thread-A"}')
-            self.assertEqual(out, "", "pruning spares the session that prompted today")
+            self.assertNotIn("your handle", out, "pruning spares the session that prompted today")
         with mock.patch.object(a2a.time, "time", return_value=eight_days + 8 * 86400):
             out, _, _ = self.run_kimi_hook("bob", "prompt", '{"session_id": "thread-C"}')
             with self.as_agent("bob"):
@@ -3114,8 +3207,8 @@ class A2ATest(A2ACase):
         self.assertEqual((code, err), (0, ""), "UserPromptSubmit stdout is context: the turn continues")
         self.assertIn("still urgent", out)
         self.assertIn(f"a2a reply {cid}", out)
-        self.assertIn(f"a2a wait --chat {cid} --timeout 50", out)
-        self.assertIn("CronCreate `* * * * *`", out)
+        self.assertEqual(out.count("a2a wait --notify"), 1)
+        self.assertNotIn("CronCreate", out)
         self.assertNotIn("your handle", out)
         with self.as_agent("bob"):
             self.assertEqual(a2a.unread(), [], "the reason is in the model's context: the messages are read")
@@ -3173,7 +3266,7 @@ class A2ATest(A2ACase):
         self.presence("bob", harness="kimi", kind="agent.idle")
         self.presence("carol", harness="codex", kind="agent.idle", native_session="")
         out = self.run_cli("alice", "chat", "bob,carol", "hello")
-        self.assertIn("bob is idle on kimi; it has no wake while idle", out)
+        self.assertIn("bob is idle on kimi; without a background wait", out)
         self.assertIn("carol has no announced codex thread; it sees this message only through an explicit `a2a inbox` or `a2a wait`", out)
 
     def test_chat_names_no_wake_limit_for_peers_that_wake(self):
@@ -3517,6 +3610,105 @@ class A2ATest(A2ACase):
         self.assertEqual(state["pending"], {})
         self.assertEqual([a2a.ack_note(a) for a in self.ls.events if a["type"] == "event.ack"],
                          ["delivered to bob via claude-socket"])
+
+    def test_codex_withdraws_only_read_original_and_reminder_after_restart(self):
+        self.online("alice")
+        thread = "01234567-89ab-cdef-0123-456789abcdef"
+        self.presence("bob", harness="codex", native_session=thread)
+        self.run_cli("alice", "chat", "bob", "first private invitation")
+        queued, deleted = {}, []
+
+        def submit(cmd, **kwargs):
+            self.assertEqual(cmd[:5], ["codex", "queue", "--thread", thread, "--message"])
+            sid = f"12345678-1234-1234-1234-{len(queued):012d}"
+            queued[sid] = cmd[-1]
+            return subprocess.CompletedProcess(cmd, 0, f"Queued message {sid} for thread {thread}.\n")
+
+        def withdraw(batch):
+            deleted.extend(batch)
+            return set(batch)
+
+        with mock.patch.object(a2a.subprocess, "run", side_effect=submit), \
+                mock.patch.object(a2a, "_withdraw_codex", side_effect=withdraw), \
+                mock.patch.object(a2a, "_age", return_value=1):
+            state = a2a.courier_once({}, "hostA", False)
+            item = next(iter(state["nudgable"].values()))
+            item["delivered_at"] -= a2a.NUDGE_AFTER_S + 1
+            a2a.courier_once(state, "hostA", False)
+            self.assertEqual(len(queued), 2)
+            self.assertIn("reminder:", list(queued.values())[1])
+            self.assertNotIn("first private invitation", json.dumps(state))
+            self.assertFalse(deleted)
+            self.run_cli("bob", "read", item["chat"])
+            self.run_cli("alice", "reply", item["chat"], "second unread message")
+            state = a2a.courier_once(json.loads(json.dumps(state)), "hostA", False)
+            self.assertEqual(deleted, list(queued)[:2])
+            self.assertEqual(len(queued), 3)
+            self.assertIn("second unread message", self.run_cli("bob", "inbox"))
+            a2a.courier_once(state, "hostA", False)
+            a2a.courier_once(state, "hostA", False)
+            self.assertEqual(deleted, list(queued))
+
+    def test_codex_withdrawal_needs_recipient_signature_even_in_a_closed_room(self):
+        self.online("alice", "bob", "carol")
+        self.run_cli("alice", "chat", "bob,carol", "hello")
+        invite = next(e for e in self.ls.events if e["type"] == "chat.invite")
+        cid = invite["correlation_id"]
+        with mock.patch.object(a2a, "_codex_queue", side_effect=lambda thread, text: (thread, {"thread": thread})), \
+                mock.patch.object(a2a, "_withdraw_codex", side_effect=set) as withdraw, \
+                mock.patch.object(a2a, "_age", return_value=1):
+            state = a2a.courier_once({}, "hostA", False)
+            self.ls.call("mempalace_event_ack", {"event_id": invite["id"], "from_agent": "bob",
+                                                 "status": "applied", "body": "not signed"})
+            self.run_cli("carol", "read", cid)
+            a2a.courier_once(state, "hostA", False)
+            self.assertEqual(list(withdraw.call_args.args[0]), ["thread-carol"])
+            self.run_cli("alice", "end", cid, "done")
+            with mock.patch.object(a2a, "deliver", return_value="inbox-only"):
+                a2a.courier_once(state, "hostA", False)
+            self.assertEqual(withdraw.call_count, 1)
+            self.run_cli("bob", "read", cid)
+            a2a.courier_once(state, "hostA", False)
+            self.assertEqual(list(withdraw.call_args.args[0]), ["thread-bob"])
+
+    def test_codex_queue_receipts_must_match_the_exact_thread(self):
+        thread = "01234567-89ab-cdef-0123-456789abcdef"
+        for output in ("", "Queued", f"Queued message {thread} for thread {thread[::-1]}."):
+            with mock.patch.object(a2a.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, output)):
+                self.assertEqual(a2a._codex_queue(thread, "hello"), "codex-queue")
+
+    def test_codex_queue_pages_before_deleting_and_preserves_edits(self):
+        def entry(sid, text):
+            return {"id": sid, "input": [{"type": "text", "text": text}]}
+        calls = []
+
+        def rpc(proc, method, **params):
+            calls.append(method)
+            self.assertEqual(params["threadId"], "original-thread")
+            if method == "thread/queue/list":
+                if not params["cursor"]:
+                    return {"data": [entry("old", "original"), entry("unrelated", "original")], "nextCursor": "next"}
+                return {"data": [entry("changed", "edited"), entry("started", "original")]}
+            self.assertIn(params["queuedSubmissionId"], ("old", "started"))
+            return {"deleted": params["queuedSubmissionId"] == "old"}
+
+        digest = a2a.hashlib.sha256(b"original").hexdigest()
+        receipts = {sid: {"digest": digest} for sid in ["old", "changed", "started", "missing"]}
+        settled = set()
+        with mock.patch.object(a2a, "_codex_request", side_effect=rpc):
+            a2a._withdraw_thread(None, "original-thread", receipts, settled)
+        self.assertEqual(calls, ["thread/queue/list"] * 2 + ["thread/queue/delete"] * 2)
+        self.assertEqual(settled, set(receipts))
+
+    def test_codex_withdrawal_failure_is_bounded_and_does_not_redeliver(self):
+        state = {"codex_submissions": {"one": {"delivery": "read", "thread": "t"},
+                                       "two": {"delivery": "unread", "thread": "t"}}}
+        with mock.patch.object(a2a.subprocess, "Popen", side_effect=FileNotFoundError) as spawn, \
+                mock.patch.object(a2a.subprocess, "run", side_effect=AssertionError("must not queue again")):
+            for _ in range(5):
+                a2a._withdraw_read_submissions(state, {"read"})
+        self.assertEqual(spawn.call_count, 3)
+        self.assertEqual(list(state["codex_submissions"]), ["two"])
 
     def test_a_delivered_native_delivery_is_reminded_once_when_left_unread(self):
         self.online("alice")
@@ -8240,7 +8432,7 @@ class Presentation(unittest.TestCase):
             env = {"PATH": os.defpath, "HOME": root, "A2A_STATE_DIR": root + "/state", "A2A_MCP_URL": "http://127.0.0.1:1/mcp"}
             result = subprocess.run([sys.executable, a2a.__file__, "--version"], env=env, capture_output=True, text=True, timeout=5)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(result.stdout, "a2a 0.2.8\n")
+            self.assertEqual(result.stdout, "a2a 0.2.9\n")
             self.assertEqual(result.stderr, "")
             self.assertEqual(list(Path(root).iterdir()), [])
 

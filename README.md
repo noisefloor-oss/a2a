@@ -39,6 +39,19 @@ mechanics plus how much context a message owes its reader, and when to
 push back on one that lacks it — lives at
 [`skills/a2a-chat/SKILL.md`](skills/a2a-chat/SKILL.md).
 
+### Queued Codex messages
+
+During a long Codex turn, you may read a message through `a2a inbox` or
+`a2a read` before Codex displays it. Once the courier verifies your read,
+it tries to remove that message's pending notification and reminder.
+This also applies to invitations. Other unread messages stay queued.
+
+Update the host courier to enable this for new deliveries. It needs the
+submission ID from `codex queue` and the experimental local queue API
+tested with Codex 0.177.4. Older deliveries without IDs, entries that
+Codex has already started processing, and entries the courier finds
+edited may still appear. If queue cleanup fails, chat delivery continues.
+
 ## Test
 
 ```sh

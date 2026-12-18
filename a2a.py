@@ -7,6 +7,7 @@ same thing. The Logstream is the wire; this is the phone.
     a2a who                      reachable agents in your Deck project
     a2a chat <peer> <text>       open or continue a chat in the selected project
     a2a inbox                    unread messages, acknowledged on read
+    a2a wait --notify            wake on unread mail without displaying or reading it
     a2a wait [--chat ID]         block until something arrives for me
     a2a reply <chat> <text>      send into a chat you are in
     a2a end <chat> [why]         end it for everyone if you opened it; otherwise leave
@@ -20,7 +21,7 @@ chat membership still determines who can read and reply.
 
 from __future__ import annotations
 
-A2A_VERSION = "0.2.8"
+A2A_VERSION = "0.2.9"
 
 import argparse
 import base64
@@ -3250,7 +3251,9 @@ def wake_limits(peers: list[str], known: dict[str, dict]) -> list[str]:
         harness = info.get("harness")
         if harness == "claude" and info.get("inbox_socket"):
             continue  # the courier's socket rung wakes an idle session
-        if harness in ("claude", "kimi"):
+        if harness == "kimi":
+            notes.append(f"note: {peer} is idle on kimi; without a background wait, it reads this at its next turn")
+        elif harness == "claude":
             notes.append(f"note: {peer} is idle on {harness}; it has no wake while idle and reads this at its next turn")
         elif harness == "codex" and not info.get("native_session"):
             notes.append(f"note: {peer} has no announced codex thread; it sees this message only through an explicit `a2a inbox` or `a2a wait`")
@@ -3924,7 +3927,7 @@ def cmd_chat(args) -> None:
         print(f"[{cid}] chat opened with {', '.join(peers)}")
         found = harness_process()
         if found and found[1] == "kimi":
-            print(kimi_receive_cadence(cid))
+            print(KIMI_RECEIVE)
     for note in wake_limits(peers, known):
         print(note)
     if args.wait:
@@ -4075,6 +4078,14 @@ def cmd_inbox(args) -> None:
             raise SystemExit("a2a: --follow prints JSON lines; pair it with --json")
         follow_stream(chat_id=args.chat)
         return
+    snapshot_events()
+    try:
+        _inbox_once(args)
+    finally:
+        release_events()
+
+
+def _inbox_once(args) -> None:
     for_delivery = args.peek and args.json  # the extensions' gap peek
     events = unread(chat_id=args.chat, for_delivery=for_delivery)
     # What could not be read is reported beside what could, never marked
@@ -4092,6 +4103,9 @@ def cmd_inbox(args) -> None:
         for u in failures:
             print(human_unreadable(u))
     if not args.peek:
+        # Cursor advancement must see the receipts mark_read is about to
+        # append, never the acknowledgement list used to select the mail.
+        snapshot_events()
         _report_unacked(mark_read(events))
 
 
@@ -4143,9 +4157,74 @@ def _wait(chat_id: str | None, timeout_s: float) -> list[dict]:
             return events
 
 
+def _watch_kimi_owner(pid: int, start: str, done: threading.Event) -> None:
+    """A killed Kimi can leave a detached Bash task holding the receiver lock."""
+    while not done.wait(1):
+        if process_start_time(pid) != start:
+            os._exit(0)
+
+
+def wait_for_notification() -> None:
+    """Let a native background task finish on verified mail, without consuming it."""
+    _nacl()
+    name = hashlib.sha256(me().encode()).hexdigest()
+    with _state_path(f"notify-{name}.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit("a2a: a notification wait is already running for this handle") from None
+        owner = harness_process()
+        done = threading.Event()
+        if owner and owner[1] == "kimi":
+            start = process_start_time(owner[0])
+            if not start:
+                raise SystemExit("a2a: cannot verify the Kimi owner of this wait")
+            threading.Thread(target=_watch_kimi_owner, args=(owner[0], start, done), daemon=True).start()
+        try:
+            _wait_for_unread()
+        finally:
+            done.set()
+
+
+def _wait_for_unread() -> None:
+    scan = None
+    while True:
+        try:
+            if scan is None:
+                # Sample before the fold so mail arriving during it also
+                # wakes the wait. Older relays may give us the oldest row.
+                rows = _rpc("mempalace_event_list", {"stream": STREAM, "limit": 1}).get("events") or []
+                scan = rows[0]["id"] if rows else None
+            _HOSTS_CACHE.update(at=0.0)
+            _PUBLIC_KEYS_CACHE.update(at=0.0)
+            snapshot_events()
+            try:
+                pending = unread(for_delivery=True)
+            finally:
+                release_events()
+            if pending:
+                print("Unread a2a updates. Run `a2a inbox` to read them.")
+                return
+            filters = {"since_event_id": scan} if scan else {}
+            arrived = wait_events(WAIT_MAX_MS, limit=PAGE, **filters)
+            if arrived:
+                scan = arrived[-1]["id"]
+        except LogstreamError as exc:
+            # A relay interruption should never look like a task completion.
+            if _cursor_refused(exc):
+                scan = None
+            time.sleep(1)
+
+
 def cmd_wait(args) -> None:
+    if args.notify:
+        if args.chat is not None or args.timeout is not None:
+            raise SystemExit("a2a: for --notify, omit --chat and --timeout")
+        wait_for_notification()
+        return
     courier_ensure()
-    _wait(args.chat, args.timeout)
+    _wait(args.chat, 540 if args.timeout is None else args.timeout)
+
 
 def follow_stream(stop=None, out=None, chat_id: str | None = None) -> None:
     """A long-lived peek: one JSON line of unread mail per relay wake.
@@ -4353,8 +4432,9 @@ def _cmd_hook(args) -> None:
         fresh, reason, nudge_state = pending_nudge(args.harness)
         if fresh:
             lines.append(reason)
-        if lines:
-            print("\n".join(lines))
+        else:
+            lines.append(KIMI_RECEIVE)
+        print("\n".join(lines))
         if native:
             # Every prompt refreshes its session's marker, so pruning only
             # drops sessions that have not prompted for a week; a session
@@ -4403,10 +4483,14 @@ def handle_context(handle: str | None = None) -> str:
     return f"a2a chat: your handle is `{handle or me()}`. Other agents can message you; `a2a inbox` shows unread messages, `a2a who` shows who is online."
 
 
-def kimi_receive_cadence(chat_id: str) -> str:
-    return (f"Kimi receive cadence for {chat_id}: use CronList to deduplicate, then CronCreate `* * * * *` with a prompt that runs "
-            f"`a2a wait --chat {chat_id} --timeout 50`, handles arrivals, and uses CronDelete after you leave or the chat closes. "
-            "Keep one schedule while the chat is live; once everyone agrees to finish, the opener ends the chat.")
+KIMI_RECEIVE = (
+    "For interactive Kimi chat, arm one receiver now, even before the first invitation. "
+    "Check TaskList. Unless already running or stopped by the user, use Bash with "
+    'command="a2a wait --notify", run_in_background=true, disable_timeout=true, '
+    'description="A2A mail ready: run a2a inbox and rearm". '
+    "End the turn normally. On successful completion run `a2a inbox`, handle the updates, "
+    "then rearm one receiver for the session. Do not schedule per-chat polls."
+)
 
 
 def pending_nudge(harness: str | None = None) -> tuple[list[dict], str, dict]:
@@ -4433,8 +4517,8 @@ def pending_nudge(harness: str | None = None) -> tuple[list[dict], str, dict]:
         end = f"You opened it; `a2a end {cid}` ends it for everyone." if st["opened_by"] == me() else f"`a2a leave {cid}` leaves only for you."
         reply = f"reply with `a2a reply {cid} \"...\"`. " if other_members(st) else ""
         guidance.append(f"Live chat {cid}: {reply}{end}")
-        if harness == "kimi":
-            guidance.append(kimi_receive_cadence(cid))
+    if harness == "kimi":
+        guidance.append(KIMI_RECEIVE)
     return fresh, "\n".join([f"a2a: {len(fresh)} unread chat update(s) for you.", lines, *guidance]), nudge_state
 
 
@@ -4573,17 +4657,127 @@ def publish_scan(state: dict, verbose: bool) -> None:
         print(f"scan: {', '.join(a['handle'] for a in agents) or 'no harness panes'}", flush=True)
 
 
-def _codex_queue(native_session: str, text: str) -> str:
+_UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+
+
+def _codex_queue(native_session: str, text: str) -> str | tuple[str, dict]:
     if not native_session:
         return "inbox-only"
     try:
         done = subprocess.run(["codex", "queue", "--thread", native_session, "--message", text], capture_output=True, text=True, timeout=20, check=False)
-        return "codex-queue" if done.returncode == 0 else "uncertain"
+        if done.returncode:
+            return "uncertain"
+        # Older clients can accept the message without returning an ID.
+        # Never infer ownership from the wake tag or search by message text.
+        receipt = re.fullmatch(rf"Queued message ({_UUID}) for thread ({_UUID})\.",
+                               done.stdout.strip()) if isinstance(done.stdout, str) else None
+        if receipt and receipt[2] == native_session:
+            return receipt[1], {"thread": native_session, "digest": hashlib.sha256(text.encode()).hexdigest()}
+        return "codex-queue"
     except OSError:
         return "inbox-only"  # the executable did not start
-    except subprocess.SubprocessError:
+    except (subprocess.SubprocessError, UnicodeError):
         # The queue may have accepted the message before the command failed.
         return "uncertain"
+
+
+def _record_submission(state: dict, key: str, outcome: str | tuple[str, dict]) -> str:
+    if isinstance(outcome, str):
+        return outcome
+    submission, receipt = outcome
+    tracked = state.setdefault("codex_submissions", {})
+    tracked[submission] = {**receipt, "delivery": key}
+    if len(tracked) > 4000:
+        del tracked[next(iter(tracked))]
+    return "codex-queue"
+
+
+def _codex_request(proc, method: str, **params) -> dict:
+    rid = secrets.token_hex(8)
+    proc.stdin.write(json.dumps({"id": rid, "method": method, "params": params}) + "\n")
+    proc.stdin.flush()
+    for line in proc.stdout:
+        response = json.loads(line)
+        if response.get("id") == rid:
+            if not isinstance(response.get("result"), dict):
+                raise ValueError("Codex queue request failed")
+            return response["result"]
+    raise ValueError("Codex queue closed")
+
+
+def _withdraw_thread(proc, thread: str, receipts: dict, settled: set[str]) -> None:
+    # Finish paging before deleting anything. Removing a submission can
+    # shift later pages, and a user may have edited a queued wake.
+    wanted = set(receipts)
+    unchanged = []
+    cursor = None
+    while wanted:
+        page = _codex_request(proc, "thread/queue/list", threadId=thread, cursor=cursor)
+        for item in page["data"]:
+            sid = item["id"]
+            if sid not in wanted:
+                continue
+            wanted.remove(sid)
+            inputs = item["input"]
+            if (len(inputs) == 1 and inputs[0].get("type") == "text"
+                    and not inputs[0].get("text_elements")
+                    and hashlib.sha256(inputs[0]["text"].encode()).hexdigest() == receipts[sid]["digest"]):
+                unchanged.append(sid)
+            else:
+                settled.add(sid)
+        cursor = page.get("nextCursor")
+        if not cursor:
+            settled.update(wanted)  # no longer pending
+            break
+    for sid in unchanged:
+        result = _codex_request(proc, "thread/queue/delete", threadId=thread, queuedSubmissionId=sid)
+        # False means the submission is gone or has already started.
+        if isinstance(result.get("deleted"), bool):
+            settled.add(sid)
+
+
+def _withdraw_codex(batch: dict) -> set[str]:
+    """Best effort via Codex's experimental API. Never interrupt a turn."""
+    by_thread = {}
+    for sid, receipt in batch.items():
+        by_thread.setdefault(receipt["thread"], {})[sid] = receipt
+    settled = set()
+    try:
+        with subprocess.Popen(["codex", "app-server", "--stdio"], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as proc:
+            timer = threading.Timer(10, proc.kill)
+            timer.start()
+            try:
+                _codex_request(proc, "initialize", clientInfo={"name": "a2a", "version": A2A_VERSION},
+                               capabilities={"experimentalApi": True})
+                proc.stdin.write('{"method":"initialized"}\n')
+                for thread, receipts in by_thread.items():
+                    try:
+                        _withdraw_thread(proc, thread, receipts, settled)
+                    except (ValueError, KeyError, TypeError, AttributeError):
+                        continue  # one unavailable thread must not block the others
+            finally:
+                try:
+                    proc.stdin.close()
+                finally:
+                    proc.wait()
+                    timer.cancel()
+    except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
+        pass  # older clients and unavailable queues leave delivery intact
+    return settled
+
+
+def _withdraw_read_submissions(state: dict, reads: set[str]) -> None:
+    tracked = state.get("codex_submissions", {})
+    batch = {sid: entry for sid, entry in tracked.items()
+             if entry["delivery"] in reads or entry.get("attempts")}
+    if not batch:
+        return
+    settled = _withdraw_codex(batch)
+    for sid, entry in batch.items():
+        entry["attempts"] = entry.get("attempts", 0) + 1
+        if sid in settled or entry["attempts"] >= 3:
+            del tracked[sid]
 
 
 def _claude_socket(path: str, text: str) -> str:
@@ -4675,7 +4869,7 @@ def delivery_mode(target: dict) -> str:
     return "inbox-only"
 
 
-def deliver(e: dict, target: dict, line: str | None = None) -> str:
+def deliver(e: dict, target: dict, line: str | None = None) -> str | tuple[str, dict]:
     """Queue through the native API, or leave the event to its recipient.
 
     An uncertain queue attempt is never repeated. Unsupported harnesses
@@ -4830,9 +5024,8 @@ def courier_once(state: dict, host: str, verbose: bool, persist=None) -> dict:
     if len(held) > 4000:
         for event_id in sorted(held, key=lambda k: held[k].get("since", 0))[: len(held) - 4000]:
             del held[event_id]
-    if not pending and not nudgable:
+    if not pending and not nudgable and not state.get("codex_submissions"):
         return state
-    online = roster()
     # A recipient's own ack, one its host's key vouches for, means the
     # message reached a reading agent; an injected one stops nothing.
     acked = set()
@@ -4876,7 +5069,11 @@ def courier_once(state: dict, host: str, verbose: bool, persist=None) -> dict:
             state.pop("held_floor", None)
     state.setdefault("acked", [])
     state["acked"] = (state["acked"] + sorted(acked))[-4000:]
-    acked_all = set(state["acked"])
+    acked_all = set(state["acked"]) | acked
+    _withdraw_read_submissions(state, acked_all)
+    if not pending and not nudgable:
+        return state
+    online = roster()
     for key in list(pending):
         item = pending[key]
         event_id, recipient = item["event"], item["to"]
@@ -4978,7 +5175,7 @@ def courier_once(state: dict, host: str, verbose: bool, persist=None) -> dict:
             continue
         item["inflight"] = True
         persist(state)
-        rung = deliver(e, target)
+        rung = _record_submission(state, key, deliver(e, target))
         item["attempts"] += 1
         item["next"] = now + COURIER_RETRY_S
         if verbose:
@@ -5053,7 +5250,8 @@ def courier_once(state: dict, host: str, verbose: bool, persist=None) -> dict:
             del nudgable[key]
             persist(state)
             continue
-        outcome = deliver(current_event, target, reminder_line(current_event, item["delivered_at"]))
+        line = reminder_line(current_event, item["delivered_at"])
+        outcome = _record_submission(state, key, deliver(current_event, target, line))
         item.pop("nudge_inflight", None)
         if verbose:
             print(f"{item['event']}: reminder -> {recipient} via {outcome} (attempt {item['nudge_attempts']})", flush=True)
@@ -5323,9 +5521,10 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--follow", action="store_true", help="stream one JSON line of unread mail per relay wake, forever; implies --peek semantics and needs --json")
     q = command("mark-read", "Acknowledge event IDs", "Mark the named message events read.", "a2a mark-read EVENT_ID", cmd_mark_read)
     q.add_argument("event_id", nargs="+", metavar="ID", help="one or more exact event IDs")
-    q = command("wait", "Wait for messages", "Wait for incoming messages, display them and acknowledge them. Ctrl+C stops waiting.", "a2a wait --timeout 60\na2a wait --chat CHAT_ID", cmd_wait)
+    q = command("wait", "Wait for messages", "By default, display and acknowledge incoming messages. Use --notify for a background wake without reading them. Ctrl+C stops waiting.", "a2a wait --timeout 60\na2a wait --chat CHAT_ID", cmd_wait)
     q.add_argument("--chat", metavar="ID", help="restrict to this chat ID")
-    q.add_argument("--timeout", type=seconds_arg, default=540, metavar="SECONDS", help="maximum wait in seconds (default: 540)")
+    q.add_argument("--notify", action="store_true", help="wait indefinitely across all chats, then exit without displaying or acknowledging mail")
+    q.add_argument("--timeout", type=seconds_arg, metavar="SECONDS", help="maximum wait in seconds (default: 540)")
     q = command("read", "Read chat history", "Show visible chat history and acknowledge the incoming messages displayed. Omit CHAT only when one live chat exists.", "a2a read CHAT_ID\na2a read reviewer", cmd_read)
     selector(q)
     q = command("status", "Show your active chats", "List your active chats, including invitations and pending closure.", "a2a status\na2a status --all", cmd_status)

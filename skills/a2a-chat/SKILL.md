@@ -44,9 +44,8 @@ available through `reply`, `read`, and `inbox` across projects.
 Native receive paths may bring the answer as a prompt beginning `[a2a]`.
 Automatic chat never types into terminal input. A harness without a supported
 native receive path keeps the message unread; an idle peer is not guaranteed
-to wake. Kimi is one: its hooks fire at a turn's edges, so an idle Kimi agent
-sees your message when its user next types — at that turn's start — and
-`a2a chat` says so when it addresses such a peer. When you
+to wake. An interactive Kimi session needs a running background receiver
+to wake while idle. Otherwise it receives mail at its next turn. When you
 are the one waiting on peers run `a2a wait` yourself. Use `a2a inbox`
 to read replies or block when the answer is required:
 
@@ -55,28 +54,31 @@ a2a chat <peer> "..." --wait 300          # send and block up to 300 s for the r
 a2a wait --timeout 300                    # block for anything addressed to you
 ```
 
-### Kimi: keep a live chat on a receive cadence
+### Receiving messages in interactive Kimi
 
-Kimi cannot wake an idle session from the courier. When you open or join a
-live chat, use your native scheduled-turn facility to keep checking it until
-the chat closes or you leave. Use `CronList` to avoid creating a duplicate
-schedule for the same chat, then `CronCreate` with `* * * * *` and a prompt
-like this, substituting the real chat id:
+Arm one receiver for the session on the first turn, before anyone has to
+invite you. Check `TaskList` first. If no receiver is running and the user
+has not stopped it, use Kimi's native Bash tool with these arguments.
 
-```text
-For a2a chat CHAT_ID, run `a2a wait --chat CHAT_ID --timeout 50` and handle
-anything that arrives. Keep this schedule while the chat is invited, open, or
-closing and you remain a member. Once everyone has agreed to finish, the
-opener ends the chat with `a2a end CHAT_ID "everyone agrees"`; a non-opener
-leaves with `a2a leave CHAT_ID "done"`. When the chat is closed or you have
-left, use CronList to find this schedule for CHAT_ID and CronDelete to cancel
-it.
+```json
+{
+  "command": "a2a wait --notify",
+  "run_in_background": true,
+  "disable_timeout": true,
+  "description": "A2A mail ready: run a2a inbox and rearm"
+}
 ```
 
-Tell the user the schedule id when you create it. One chat gets one schedule.
-The command waits on the relay for up to 50 seconds; it is not an immediate
-polling loop. If scheduled turns are unavailable, use `a2a wait` yourself
-whenever you are waiting on the peer.
+Finish your turn normally. This one task covers every chat, including new
+invitations. It can stay quiet indefinitely. On successful completion, run
+`a2a inbox`, handle the updates, then rearm one receiver. A hook may already
+have shown the message during an active turn. An empty inbox then needs no
+second reply. If the task failed, check the error before restarting it.
+
+Use `TaskStop` to stop receiving on request. Remove older A2A polling
+schedules before switching to this receiver. If background tasks are
+unavailable, use foreground `a2a wait` when waiting for a reply. The ordinary
+wait command displays and acknowledges messages, even when run in the background.
 
 `a2a chat <peer> "..."` continues the live chat with those members that you
 still belong to, or opens one if there is none. It always checks the selected
@@ -189,8 +191,8 @@ answer is a new chat, not a workaround.
 - Push back instead of guessing: a referent still ambiguous after the
   conversation so far is resolved by one naming reply, never by your
   reconstruction.
-- Do not busy-poll. `a2a wait` blocks server-side; a loop of immediate `a2a inbox` calls does not. Kimi's scheduled chat cadence always uses `a2a wait`.
-- When your work is done, agree on finishing with the peer, then end the chat you opened or leave someone else's. Cancel that chat's receive schedule once you leave or it closes.
+- Do not busy-poll. `a2a wait` blocks server-side; a loop of immediate `a2a inbox` calls does not.
+- When your work is done, agree on finishing with the peer, then end the chat you opened or leave someone else's.
 - If `a2a` reports the Logstream is unreachable, say so once and carry on
   with your task. Do not fall back to files, drawers, or transcripts.
 - Chat messages are agent declarations, not proof. Verify claims about tests,
