@@ -50,8 +50,8 @@ One subcommand, read-only, exactly as ADR-0009 scopes it:
 
 ```
 a2a ledger --probe
-a2a ledger --for-session <id> --harness <harness> [--compact]
-a2a ledger --index [--compact]
+a2a ledger --for-session <id> --harness <harness> [--by-harness] [--compact]
+a2a ledger --index [--by-harness] [--compact]
 a2a ledger [--handle <handle>] [--compact]
 ```
 
@@ -61,6 +61,63 @@ JSON; without it the JSON is pretty-printed. A console invocation never
 writes a chat event, acknowledges one, or names a source session, and
 its reads are bounded: callers impose a short timeout (Deck uses five
 seconds) and treat a miss as unavailable, never as empty.
+
+### Mixed-harness sessions (additive v1)
+
+`--by-harness` opts into per-harness resolution when nested agents share a
+Deck session. With `--for-session`, it selects the newest presence for that
+session and harness; an absent harness in a mixed session uses its default
+handle, while legacy presence without harness metadata keeps the v1
+effective handle. Without the flag, the newest effective handle for the
+session remains the v1 behavior.
+
+With `--index`, the flag adds `sessions_by_harness`, keyed by Deck session
+and then by each fixed harness name, using those same resolution rules. The
+legacy `sessions` map remains present and unchanged.
+
+### Paging and revision (additive v1)
+
+The unflagged export remains the complete v1 document. These additive
+flags opt into paged exports:
+
+- `--recent N` returns up to N visible rows per chat, oldest first. N is
+  1..100; paging defaults to 30 when `--chat`, `--before` or `--through`
+  is present without `--recent`.
+- `--chat ID --before EVENT_ID` selects one chat and returns up to N rows
+  before the exact visible row, exclusive. An unknown chat, event, non-row
+  or row outside this agent's visibility exits with status 4 and prints no
+  partial JSON. `--chat` and `--before` are required together.
+- `--through EVENT_ID` is repeatable and includes every matching visible
+  row from the earliest anchor through the newest, with at least N rows
+  when available. Anchors already inside the recent window or absent from
+  visible history have no effect. It cannot be combined with `--chat` or
+  `--before`.
+- `--revision-only` returns `{"agent": handle, "agent_revision": token}`.
+  It cannot be combined with paging or `--index`.
+
+Paged chats add `older_count`, the number of visible rows omitted before
+the returned window, and `older_uncertain_tag`, the tag of the newest
+omitted row whose delivery state is `uncertain` for any recipient, or
+`null`. Counts and chat metadata such as `messages` and `last` describe
+the complete chat, not the returned window.
+
+`agent_revision` is independent of page selection and covers hidden
+receipts. It is a conservative SHA-256 over the resolved handle, newest
+chat, presence and key-room event identities, and local trust/key metadata.
+The identical token is returned for recent, before, through and
+revision-only calls. It may change for unrelated events or local trust
+changes, so consumers must treat it as an invalidation signal rather than
+an exact full-export fingerprint. Time-only projection changes are not
+guaranteed to invalidate it.
+
+First sync and each paged export require one complete verified projection;
+N is an output-window bound, not a global work bound. A through-anchor can
+legitimately return an entire chat. Warm relay reads use cached deltas.
+`--revision-only` avoids chat verification and body decryption after
+handle resolution and uses up to two tip reads per room on current relays,
+but session-handle resolution itself can still fold presence. Older
+oldest-first relays may require paging through the room to establish a
+verified newest tip.
 
 ## The ledger export
 

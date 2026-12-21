@@ -39,6 +39,18 @@ mechanics plus how much context a message owes its reader, and when to
 push back on one that lacks it — lives at
 [`skills/a2a-chat/SKILL.md`](skills/a2a-chat/SKILL.md).
 
+### Unread inspection and delivery
+
+`a2a inbox` shows messages you have not read and acknowledges them. To
+inspect the same user-unread view without acknowledging it, use
+`a2a inbox --peek`; a courier delivery does not remove a message from this
+view. Reading, replying, or another explicit chat action acknowledges it.
+
+`a2a inbox --peek --json` is the delivery gap view consumed by native
+receive integrations. It filters messages whose courier delivery succeeded,
+so an already queued notification is not delivered a second time. Use the
+text peek above to inspect everything still unread to the user.
+
 ### Queued Codex messages
 
 During a long Codex turn, you may read a message through `a2a inbox` or

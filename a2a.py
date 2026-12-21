@@ -21,11 +21,12 @@ chat membership still determines who can read and reply.
 
 from __future__ import annotations
 
-A2A_VERSION = "0.2.9"
+A2A_VERSION = "0.2.10"
 
 import argparse
 import base64
 import calendar
+import concurrent.futures
 import contextlib
 import hashlib
 import fcntl
@@ -37,6 +38,7 @@ import re
 import secrets
 import socket
 import shutil
+import sqlite3
 import threading
 import textwrap
 import stat
@@ -104,7 +106,7 @@ def _observation_key(event: dict) -> str:
     return f"{me()}|{key}"
 
 
-def _hold_expired(event: dict) -> bool:
+def _hold_expired(event: dict, *, observe: bool = True) -> bool:
     """Whether an unverified event has exhausted its local observation hold.
 
     The relay timestamp describes the event, not when this replica first saw
@@ -114,6 +116,8 @@ def _hold_expired(event: dict) -> bool:
     each process, with one locked read-merge-write per observation scan.
     The durable observation cursor, not an unbounded tombstone history,
     prevents expired events from starting another hold on a later scan.
+    A reader that files nothing under its own name starts no hold: what it
+    has not seen is not expired, and nothing is written.
     """
     global _FIRST_SEEN_UNVERIFIED
     in_transition = getattr(_OBSERVATION_LOCAL, "active", False)
@@ -123,6 +127,8 @@ def _hold_expired(event: dict) -> bool:
     first = observed.get(key)
     if first is not None:
         return now - first >= HOLD_S
+    if not observe:
+        return False
     if in_transition:
         if _OBSERVATION_LOCAL.owner_count >= HOLD_OBSERVATIONS_MAX:
             return False
@@ -155,7 +161,7 @@ def _hold_expired(event: dict) -> bool:
     return False
 
 
-def _settle_observation(event: dict, *, inbox: bool = False) -> None:
+def _settle_observation(event: dict, *, inbox: bool = False, persist: bool = True) -> None:
     """Settle an event before releasing its observation slot.
 
     Observation reclamation advances only its own cursor. Inbox advancement
@@ -165,8 +171,9 @@ def _settle_observation(event: dict, *, inbox: bool = False) -> None:
     event_id = event.get("id")
     key = _observation_key(event)
     cursor_name = inbox_cursor_name() if inbox else observation_cursor_name()
-    write_state(cursor_name, {"version": INBOX_CURSOR_VERSION, "cursor": event_id,
-                              "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+    if persist:
+        write_state(cursor_name, {"version": INBOX_CURSOR_VERSION, "cursor": event_id,
+                                  "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
     if getattr(_OBSERVATION_LOCAL, "active", False):
         observed = _OBSERVATION_LOCAL.observed
         if key in observed:
@@ -347,14 +354,34 @@ def append(type_: str, room: str, to: str | None = None, **fields) -> dict:
 PAGE = 500
 
 # A one-shot read command folds the logstream once and exits: snapshot
-# mode lists each filter set once per process, served through the
-# on-disk mirror below. Long-running loops never enable it — the
-# courier's and wait's whole job is seeing what arrives next.
+# mode lists each filter set once per process. Long-running loops never
+# enable it — the courier's and wait's whole job is seeing what arrives
+# next. Both list rooms through the on-disk mirror below; see mirrored_reads.
 _EVENTS_SNAPSHOT: dict | None = None
 _VERIFIED_CHATS_SNAPSHOT: dict | None = None
+_MIRROR_READS = False
 # The derived placement state serves one derivation per snapshot; see the
 # derived presence state section below.
 _PRESENCE_STATE_MEMO: dict = {"derived": None, "at": 0.0}
+
+
+@contextlib.contextmanager
+def mirrored_reads():
+    """Whole-room listings read the mirror for the duration.
+
+    Every command and every long-running loop opts in: a relay page costs
+    tenths of a second once a room has grown, and each of them folds a whole
+    room more than once or keeps folding it. A caller that lists a room once
+    and is done still reads the relay as it holds the room, so it never
+    depends on what an earlier listing mirrored.
+    """
+    global _MIRROR_READS
+    previous = _MIRROR_READS
+    _MIRROR_READS = True
+    try:
+        yield
+    finally:
+        _MIRROR_READS = previous
 
 
 def snapshot_events() -> None:
@@ -371,6 +398,30 @@ def release_events() -> None:
     _EVENTS_SNAPSHOT = None
     _VERIFIED_CHATS_SNAPSHOT = None
     _PRESENCE_STATE_MEMO.update(derived=None, at=0.0)
+
+
+_WINDOW_REFUSED = False
+
+
+def _windowed_pages(filters: dict, keep_from: str | None, since: str | None = None, checkpoint=None) -> list[dict]:
+    """The listing that fills or continues a mirror.
+
+    A retention-bounded mirror asks the relay for its window alone: paging
+    history it would drop on arrival cost sixty pages at thirty thousand
+    presence events, for a roster that reads six hours. A relay that refuses
+    the window filter is not asked again in this process.
+    """
+    global _WINDOW_REFUSED
+    if keep_from is not None and not _WINDOW_REFUSED:
+        try:
+            return _paged_events({**filters, "since_created_at": keep_from}, since=since, checkpoint=checkpoint)
+        except LogstreamError as exc:
+            # Only the relay's own refusal of this filter means it does not
+            # know it; a complaint about the value is a fault like any other.
+            if exc.code != -32602 or "Unknown parameter 'since_created_at'" not in str(exc):
+                raise
+            _WINDOW_REFUSED = True
+    return _paged_events(filters, since=since, checkpoint=checkpoint)
 
 
 def list_events(**filters) -> list[dict]:
@@ -392,9 +443,11 @@ def list_events(**filters) -> list[dict]:
 def _read_events(filters: dict) -> list[dict]:
     filters.setdefault("stream", STREAM)
     filters["limit"] = PAGE
-    if _EVENTS_SNAPSHOT is None or "since_event_id" in filters or "since_created_at" in filters:
-        # A live read: long-running loops and caller-driven cursors never
-        # touch the disk cache; only one-shot reads (snapshot mode) do.
+    if "since_event_id" in filters or "since_created_at" in filters:
+        # A caller's cursor asks the relay what came after it: a mirror only
+        # knows what it has already synced, so it can never answer that.
+        return _paged_events(filters)
+    if not _MIRROR_READS and _EVENTS_SNAPSHOT is None:
         return _paged_events(filters)
     cache = _EventsCache(filters)
     doc = cache.read_doc()
@@ -411,7 +464,7 @@ def _read_events(filters: dict) -> list[dict]:
         cache.write(events, tip=tip)
     cursor = tip_id or (events[-1]["id"] if events else None)
     try:
-        delta = _paged_events(filters, since=cursor)
+        delta = _windowed_pages(filters, cache.keep_from, cursor, checkpoint=_mirror_checkpoint(cache, False, events))
     except LogstreamError:
         if cursor is None:
             raise
@@ -419,11 +472,10 @@ def _read_events(filters: dict) -> list[dict]:
         # this state dir moved palaces). Its rooms are re-listed whole.
         delta = None
     if delta is None:
-        events = _paged_events(filters)
+        events = _windowed_pages(filters, cache.keep_from, checkpoint=_mirror_checkpoint(cache, True))
         cache.replace(events, tip={"id": events[-1]["id"], "seq": events[-1].get("seq")} if events else None)
     elif delta:
         events.extend(delta)
-        cache.write(events, tip={"id": delta[-1]["id"], "seq": delta[-1].get("seq")})
     return events
 
 
@@ -448,17 +500,17 @@ def _list_page(filters: dict) -> list[dict]:
     return _rpc("mempalace_event_list", filters).get("events") or []
 
 
-def _paged_events(filters: dict, since: str | None = None) -> list[dict]:
+def _paged_events(filters: dict, since: str | None = None, checkpoint=None) -> list[dict]:
     global _ORDER_REFUSED
     if since is not None:
         filters = {**filters, "since_event_id": since}
     try:
-        return _pages_in_order(dict(filters))
+        return _pages_in_order(dict(filters), checkpoint)
     except LogstreamError as exc:
         if str(exc) != _UNORDERED or not _ORDER_REFUSED:
             raise
         _ORDER_REFUSED = False  # ask once more; a relay that still refuses and still misorders raises below
-        return _pages_in_order(dict(filters))
+        return _pages_in_order(dict(filters), checkpoint)
 
 def _paged_events_relaxed(filters: dict, since: str | None, on_reset=None) -> list[dict]:
     """A listing from a caller-held cursor, surviving a reset palace: the
@@ -467,7 +519,9 @@ def _paged_events_relaxed(filters: dict, since: str | None, on_reset=None) -> li
     ack trail lives on the relay too, so after a reset everything reads
     as unread — the true state of a reset world."""
     if since is None:
-        return _paged_events(dict(filters))
+        # A reader with no cursor yet wants the whole room, which is a
+        # whole-room listing: the mirror serves it, a page at the relay does not.
+        return list_events(**filters)
     try:
         return _paged_events(dict(filters), since=since)
     except LogstreamError as exc:
@@ -479,9 +533,34 @@ def _paged_events_relaxed(filters: dict, since: str | None, on_reset=None) -> li
 
 
 
-def _pages_in_order(filters: dict) -> list[dict]:
+_MIRROR_CHECKPOINT_PAGES = 10
+
+
+def _mirror_checkpoint(cache: "_EventsCache", replace: bool, base: list[dict] | None = None):
+    checkpointed = False
+
+    def checkpoint(page: list[dict], count: int, done: bool) -> None:
+        nonlocal checkpointed
+        if not page and not replace:
+            return
+        if not done and count % _MIRROR_CHECKPOINT_PAGES:
+            return
+        tip = {"id": page[-1]["id"], "seq": page[-1].get("seq")} if page else None
+        if replace:
+            cache.replace(page, tip=tip)
+        elif checkpointed:
+            cache.seen = None
+            cache.write(page, tip=tip)
+        else:
+            cache.write((base or []) + page, tip=tip)
+        checkpointed = True
+    return checkpoint
+
+
+def _pages_in_order(filters: dict, checkpoint=None) -> list[dict]:
     events: list[dict] = []
     last = None
+    count = 0
     while True:
         page = _list_page(filters)
         for e in page:
@@ -492,27 +571,42 @@ def _pages_in_order(filters: dict) -> list[dict]:
                 raise LogstreamError(_UNORDERED)
             last = seq
         events.extend(page)
-        if len(page) < PAGE:
+        count += 1
+        done = len(page) < PAGE
+        if checkpoint is not None:
+            checkpoint(events, count, done)
+        if done:
             return events
         filters["since_event_id"] = page[-1]["id"]
+
+
+def _file_stamp(path: Path) -> tuple | None:
+    """What identifies a mirror file as the one a reader read: its inode,
+    write time and size. Every write lands by rename, on a new inode."""
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    return info.st_ino, info.st_mtime_ns, info.st_size
 
 
 class _EventsCache:
     """This host's mirror of one filter set's matching events, on disk.
 
-    Only one-shot read commands (snapshot mode) list through it; the
-    courier and every caller-held cursor always read the relay live.
-    The logstream is append-only and its events immutable, so a listing
-    is the cached events plus whatever arrived since the cached tip, and
-    since_event_id cannot skip an event however late a peer syncs it in.
-    The relay refuses a cursor it does not know, so a reset palace fails
-    the delta loudly and the mirror is rebuilt rather than read stale.
+    Every command and long-running loop lists through it; only a caller's
+    own cursor reads the relay without it. The logstream is append-only and
+    its events immutable, so a listing is the cached events plus whatever
+    arrived since the cached tip, and since_event_id cannot skip an event
+    however late a peer syncs it in. The relay refuses a cursor it does not
+    know, so a reset palace fails the delta loudly and the mirror is rebuilt
+    rather than read stale.
     """
 
     def __init__(self, filters: dict) -> None:
         self.key = json.dumps([MCP_URL, sorted(filters.items())])
         digest = hashlib.sha256(self.key.encode()).hexdigest()[:40]
         self.path = _state_path(f"events-cache-{digest}.json")
+        self.seen: tuple | None = None  # the (stamp, tip) this process read, if any
         # Presence alone is retention-bounded: the roster folds nothing
         # older than its horizon, so the mirror keeps a little past that
         # and drops the rest. Chat history is permanent and stays whole.
@@ -523,8 +617,13 @@ class _EventsCache:
         return self.read_doc()["events"] if self.read_doc() else []
 
     def read_doc(self) -> dict | None:
+        self.seen = None
         try:
-            doc = json.loads(self.path.read_text())
+            with open(self.path) as source:
+                # The stamp is taken on the file actually read, never beside
+                # it: a write that still finds it has raced nobody.
+                info = os.fstat(source.fileno())
+                doc = json.loads(source.read())
         except (OSError, ValueError):
             return None
         if not isinstance(doc, dict) or doc.get("key") != self.key or not isinstance(doc.get("events"), list):
@@ -541,6 +640,7 @@ class _EventsCache:
         elif not isinstance(tip, dict):
             doc["tip"] = {"id": doc["events"][-1]["id"] if doc["events"] else None,
                           "seq": doc["events"][-1].get("seq") if doc["events"] else None}
+        self.seen = ((info.st_ino, info.st_mtime_ns, info.st_size), doc["tip"])
         return doc
 
     # Both writes go through the lock. write merges what is on disk now:
@@ -564,7 +664,9 @@ class _EventsCache:
             seq_of = lambda t: t.get("seq") if isinstance(t, dict) and isinstance(t.get("seq"), int) else -1
             return tip if seq_of(tip) >= seq_of(stored) else stored
 
-        self._store(fold, merge_tip)
+        # The events are already the union of what this process read and the
+        # delta it fetched, so an unraced write folds nothing more in.
+        self._store(fold, merge_tip, self.seen)
 
     # replace is the rebuild after the relay refused the cached cursor:
     # the palace holds nothing the mirror remembers, so merging would
@@ -572,15 +674,26 @@ class _EventsCache:
     def replace(self, events: list[dict], tip: str | None = None) -> None:
         if self.keep_from is not None:
             events = [e for e in events if str(e.get("created_at") or "") >= self.keep_from]
-        self._store(lambda current: list(events), lambda doc: tip)
+        self._store(lambda current: list(events), lambda doc: tip, False)
 
-    def _store(self, fold, tip_of=lambda doc: None) -> None:
+    def _store(self, fold, tip_of=lambda doc: None, read=None) -> None:
+        """`read` is the (stamp, tip) this process read before it fetched its
+        delta, False for a write that replaces the mirror, None when nothing
+        was read. While the mirror still carries that stamp no other writer
+        has landed since the read, so the events already hold the union and
+        the mirror is not parsed a second time; otherwise what is on disk
+        now is folded in first."""
         lock_path = self.path.with_suffix(".lock")
         try:
             with open(lock_path, "a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 try:
-                    doc = self.read_doc()
+                    if read is False:
+                        doc = None
+                    elif read is not None and read[0] == _file_stamp(self.path):
+                        doc = {"tip": read[1]}  # nobody has written since the read: what was read is on disk
+                    else:
+                        doc = self.read_doc()
                     merged = fold((doc or {}).get("events") or [])
                     tip = tip_of(doc)
                     if tip is None:
@@ -713,7 +826,7 @@ def _derive_presence(maps: dict) -> dict:
     relay order — the same result as folding the whole room at this
     moment."""
     out = {"hosts": {}, "auth": {}, "projects": {}, "sessions": {},
-           "names": {}, "harness": {}, "session_handle": {}}
+           "names": {}, "harness": {}, "session_handle": {}, "session_harness_handle": {}}
     ordered = _judge_rows(maps)
 
     def remember_project(handle: str, host: str, at: float, metadata: dict) -> None:
@@ -755,6 +868,9 @@ def _derive_presence(maps: dict) -> dict:
         session = row["fields"].get("deck_session")
         if isinstance(session, str) and session:
             _derive_newer(out["session_handle"], session, named, seq)
+            harness = row["fields"].get("harness")
+            if isinstance(harness, str) and harness:
+                _derive_newer(out["session_harness_handle"], (session, harness), named, seq)
         if verdict is True:
             current = out["auth"].get(named)
             if current is None or seq < current[1]:
@@ -769,6 +885,7 @@ def _derive_presence(maps: dict) -> dict:
         "auth": out["auth"],
         "harness": {k: v[0] for k, v in out["harness"].items()},
         "session_handle": {k: v[0] for k, v in out["session_handle"].items()},
+        "session_harness_handle": {k: v[0] for k, v in out["session_harness_handle"].items()},
         "names": {k: v[0] for k, v in out["names"].items()},
         "projects": {k: (v[0][0], v[0][1], v[1]) for k, v in out["projects"].items()},
         "sessions": dict(out["sessions"]),
@@ -812,6 +929,7 @@ def _prune_retention(maps: dict, ordered: list[tuple[int, dict]]) -> None:
 
     latest_claim: dict[str, dict] = {}
     latest_session_name: dict[str, tuple[dict, str]] = {}
+    latest_session_harness_name: dict[tuple, tuple[dict, str]] = {}
     earliest_vouch: dict[str, dict] = {}
     latest_harness: dict[str, dict] = {}
     latest_placement: dict[tuple, dict] = {}  # (handle, host) -> row, by moment
@@ -875,6 +993,11 @@ def _prune_retention(maps: dict, ordered: list[tuple[int, dict]]) -> None:
         if isinstance(named, str) and named and isinstance(session, str) and session:
             if session not in latest_session_name or seq >= latest_session_name[session][0]["seq"]:
                 latest_session_name[session] = (row, named)
+            harness = row["fields"].get("harness")
+            if isinstance(harness, str) and harness:
+                key = (session, harness)
+                if key not in latest_session_harness_name or seq >= latest_session_harness_name[key][0]["seq"]:
+                    latest_session_harness_name[key] = (row, named)
         if row["verdict"] is not True or not (isinstance(named, str) and named):
             continue
         if named not in earliest_vouch:
@@ -915,6 +1038,8 @@ def _prune_retention(maps: dict, ordered: list[tuple[int, dict]]) -> None:
         register(row, handle)
     for (row, handle) in latest_session_name.values():
         register(row, handle)
+    for (row, handle) in latest_session_harness_name.values():
+        register(row, handle)
     for handle, row in earliest_vouch.items():
         register(row, handle)
     for handle, row in latest_harness.items():
@@ -954,9 +1079,14 @@ def _presence_state_refresh() -> dict:
         if isinstance(tip.get("id"), str) and tip["id"]:
             try:
                 delta = _paged_events(dict(base), since=tip["id"])
-                if delta:
-                    _fold_presence(maps, _presence_triples(delta))
-                    maps["tip"] = {"id": delta[-1]["id"], "seq": delta[-1].get("seq")}
+                if not delta:
+                    # Recheck trust even at the same tip. There are no new
+                    # rows to union with concurrent writers.
+                    derived = _derive_presence(maps)
+                    _PRESENCE_STATE_MEMO.update(derived=derived, at=time.perf_counter())
+                    return derived
+                _fold_presence(maps, _presence_triples(delta, verify=False))
+                maps["tip"] = {"id": delta[-1]["id"], "seq": delta[-1].get("seq")}
             except LogstreamError as exc:
                 if not _cursor_refused(exc):
                     raise  # downtime is not a reset: propagate, keep the state
@@ -965,17 +1095,13 @@ def _presence_state_refresh() -> dict:
             maps = None
     if maps is None:
         maps = {"rows": {}, "scans": {}}
-        triples = _presence_triples(_paged_events(dict(base)))
+        triples = _presence_triples(_paged_events(dict(base)), verify=False)
         _fold_presence(maps, triples)
-        _derive_presence(maps)  # judges and prunes what was just folded
         tip = {"id": triples[-1][0]["id"], "seq": triples[-1][0].get("seq")} if triples else {}
-        reconciled = _presence_state_store(path, maps, tip, replace=True)
-        derived = _derive_presence(reconciled)
+        derived = _presence_state_store(path, maps, tip, replace=True)
         _PRESENCE_STATE_MEMO.update(derived=derived, at=time.perf_counter())
         return derived
-    _derive_presence(maps)  # judge the delta, prune, then persist the union
-    reconciled = _presence_state_store(path, maps, maps.get("tip") or tip)
-    derived = _derive_presence(reconciled)
+    derived = _presence_state_store(path, maps, maps.get("tip") or tip)
     _PRESENCE_STATE_MEMO.update(derived=derived, at=time.perf_counter())
     return derived
 
@@ -989,19 +1115,19 @@ def _presence_state_read(path) -> dict | None:
         return None
     if set(doc["maps"]) - {"rows", "scans"} or not {"rows", "scans"} <= set(doc["maps"]):
         return None
-    if doc.get("schema") != 2:
+    if doc.get("schema") != 3:
         return None  # an older retention format: rebuild whole
     return doc
 
 
-def _presence_state_store(path, maps: dict, tip: dict, replace: bool = False) -> dict | None:
+def _presence_state_store(path, maps: dict, tip: dict, replace: bool = False) -> dict:
     """Persist the state under the lock. Concurrent writers union first —
     rows are immutable and keyed by relay sequence — and the union is then
     judged and pruned before it is written, so the disk state stays bounded
-    however many writers race. Returns the reconciled maps so the caller's
-    derivation includes rows another process had already stored."""
+    however many writers race. Return the placement computed while pruning
+    the union so verification runs once per refresh."""
     lock_path = path.with_suffix(".lock")
-    merged = None
+    merged = derived = None
     try:
         with open(lock_path, "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
@@ -1019,17 +1145,17 @@ def _presence_state_store(path, maps: dict, tip: dict, replace: bool = False) ->
                         tip = stored
                 else:
                     merged = {k: v for k, v in maps.items() if k != "tip"}
-                _prune_retention(merged, _judge_rows(merged))
+                derived = _derive_presence(merged)
                 persisted = {k: v for k, v in merged.items() if k != "tip"}
                 temporary = path.with_suffix(".tmp")
-                temporary.write_text(json.dumps({"url": MCP_URL, "schema": 2, "tip": tip, "maps": persisted}))
+                temporary.write_text(json.dumps({"url": MCP_URL, "schema": 3, "tip": tip, "maps": persisted}))
                 temporary.chmod(0o600)
                 temporary.replace(path)
             finally:
                 fcntl.flock(lock, fcntl.LOCK_UN)
     except OSError:
         pass  # the state is an accelerator; placement never fails over it
-    return merged if merged is not None else {k: v for k, v in maps.items() if k != "tip"}
+    return derived if derived is not None else _derive_presence(merged if merged is not None else maps)
 
 
 def wait_events(timeout_ms: int, **filters) -> list[dict]:
@@ -1365,15 +1491,28 @@ def handle_tag(deck_session: str, pid: int) -> str:
     return deck_session[:4].lower() if deck_session else str(pid)
 
 
+# The name this session chose, kept for as long as its identity file says
+# the same thing: a fold asks who is reading for every event it judges. The
+# file's stamp is what is checked on each call; another process may name this
+# session while a follower runs, and only a changed file is read again.
+_NAMED_HANDLE: dict = {"session": None, "stamp": None, "handle": None}
+
+
 def me() -> str:
     if os.environ.get("A2A_HANDLE"):
         return os.environ["A2A_HANDLE"].strip()
-    identity = read_state(f"identity-{session_key()}.json")
-    if identity.get("handle"):
-        return identity["handle"]
-    # The default is never persisted: it is recomputed the same way by the
-    # courier's pane scan, so the two can never drift apart.
-    return default_handle()
+    session = session_key()
+    try:
+        info = (STATE_DIR / f"identity-{session}.json").stat()
+        stamp = (info.st_ino, info.st_mtime_ns, info.st_size)
+    except OSError:
+        stamp = None
+    if _NAMED_HANDLE["session"] != session or _NAMED_HANDLE["stamp"] != stamp:
+        identity = read_state(f"identity-{session}.json")
+        # The default is never persisted: it is recomputed the same way by the
+        # courier's pane scan, so the two can never drift apart.
+        _NAMED_HANDLE.update(session=session, stamp=stamp, handle=identity.get("handle") or default_handle())
+    return _NAMED_HANDLE["handle"]
 
 
 def set_handle(handle: str) -> None:
@@ -1486,7 +1625,7 @@ def _age(event: dict) -> int:
     return int(time.time() - seen)
 
 
-def presence_events(**filters) -> list[tuple[dict, dict, bool]]:
+def presence_events(newer_than: str | None = None, **filters) -> list[tuple[dict, dict, bool]]:
     """Presence, oldest first, as (event, fields without the signature,
     vouched): vouched when the host the fields name signed them with its
     own key, this host's or one pinned here, and the event's writer is
@@ -1496,11 +1635,14 @@ def presence_events(**filters) -> list[tuple[dict, dict, bool]]:
     writer's name are a claim like any other. Every consumer of
     presence reads through this, so a claim anyone can write never
     supplies a host, a pane, a socket or a native session to anything
-    that acts."""
-    return _presence_triples(list_events(room=ROOM_PRESENCE, **filters))
+    that acts. Rows relayed before `newer_than` are dropped unjudged."""
+    events = list_events(room=ROOM_PRESENCE, **filters)
+    if newer_than is not None:
+        events = [e for e in events if str(e.get("created_at") or "") >= newer_than]
+    return _presence_triples(events)
 
 
-def _presence_triples(events: list[dict]) -> list[tuple[dict, dict, bool]]:
+def _presence_triples(events: list[dict], verify: bool = True) -> list[tuple[dict, dict, bool]]:
     out = []
     keys_of: dict[str, list[bytes]] = {}
     for event in events:
@@ -1510,7 +1652,7 @@ def _presence_triples(events: list[dict]) -> list[tuple[dict, dict, bool]]:
         vouched = False
         writer = event.get("from_agent") or ""
         signed_for = f"courier@{host}" if event["type"] == "courier.scan" else fields.get("handle")
-        if isinstance(host, str) and host and isinstance(meta.get("sig"), str) and writer and writer == signed_for and isinstance(fields.get("at"), (int, float)) and not isinstance(fields.get("at"), bool) and isinstance(fields.get("nonce"), str):
+        if verify and isinstance(host, str) and host and isinstance(meta.get("sig"), str) and writer and writer == signed_for and isinstance(fields.get("at"), (int, float)) and not isinstance(fields.get("at"), bool) and isinstance(fields.get("nonce"), str):
             if host not in keys_of:
                 keys_of[host] = verify_keys_of(host)
             vouched = host_vouches(host, meta["sig"], {"kind": event["type"], **fields}, keys_of[host])
@@ -1563,14 +1705,13 @@ def roster(max_age_s: int = PRESENCE_TTL_S) -> dict[str, dict]:
     def vouched_age(event, fields):
         return max(_age(event), int(now - fields["at"]))
 
-    for event, fields, vouched in presence_events():
-        # The horizon is a local slice, not a server-side cursor: a
-        # since_created_at filter marks the listing caller-driven, which
-        # bypasses the disk mirror and re-pages the whole presence room on
-        # every roster fold — the single largest read cost in every
-        # one-shot command. The room itself is mirrored incrementally.
-        if str(event.get("created_at") or "") < horizon:
-            continue
+    # The horizon is a local slice, not a server-side cursor: a
+    # since_created_at filter marks the listing caller-driven, which
+    # bypasses the disk mirror and re-pages the whole presence room on
+    # every roster fold — the single largest read cost in every one-shot
+    # command. The room itself is mirrored incrementally, and the rows the
+    # fold would skip first are dropped before a signature is judged.
+    for event, fields, vouched in presence_events(newer_than=horizon):
         who = event.get("from_agent") or ""
         if event["type"] == "courier.scan":
             if vouched:
@@ -1782,6 +1923,27 @@ def box_public(verify_key_bytes: bytes) -> bytes:
         if len(_BOX_PUBLIC_CACHE) > 256:
             _BOX_PUBLIC_CACHE.clear()
         _BOX_PUBLIC_CACHE[verify_key_bytes] = found
+    return found
+
+# The box between two keys is the same for every event they exchange, and
+# deriving its shared key is the dearest part of opening one: every fold
+# opens a whole room, so each pair is derived once per process.
+_BOX_CACHE: dict[tuple[str, str], object] = {}
+
+
+def _sealed_box(mine: "HostKey", peer_fingerprint: str, peer_public: bytes):
+    """The box from a peer's key to this host's, derived once per pair.
+
+    `peer_public` is the verify key `peer_fingerprint` names; the pair is
+    keyed by the two fingerprints, so a rotated host key derives anew."""
+    pair = (mine.fingerprint, peer_fingerprint)
+    found = _BOX_CACHE.get(pair)
+    if found is None:
+        nacl = _nacl()
+        found = nacl.public.Box(mine.box, nacl.public.PublicKey(box_public(peer_public)))
+        if len(_BOX_CACHE) > 256:
+            _BOX_CACHE.clear()
+        _BOX_CACHE[pair] = found
     return found
 
 
@@ -2499,7 +2661,7 @@ def open_inner(e: dict) -> tuple[dict, str | None, str | None, str | None]:
     if peer_public is None:
         return {}, f"the other host's key {peer_fp} is not announced", None, None
     try:
-        box = nacl.public.Box(mine.box, nacl.public.PublicKey(box_public(peer_public)))
+        box = _sealed_box(mine, peer_fp, peer_public)
         # Only the canonical spelling of the bytes is a box: a copy with
         # its base64 re-spelt is not the same event and not an event.
         ciphertext = base64.b64decode(body, validate=True)
@@ -2596,12 +2758,12 @@ UNREADABLE_LIMIT = 20
 REASON_CHARS = 160
 
 
-def _fold_unreadable(verified: list[dict], events: list[dict], chats: dict[str, dict] | None) -> list[tuple[str, dict]]:
+def _fold_unreadable(verified: list[dict], events: list[dict], chats: dict[str, dict] | None, observe: bool = True) -> list[tuple[str, dict]]:
     accepted = {e["id"] for e in verified}
     scopes = scope_index(verified)
     out = []
     for e in events:
-        if e["type"] not in CHAT_TYPES or e["id"] in accepted or _hold_expired(e):
+        if e["type"] not in CHAT_TYPES or e["id"] in accepted or _hold_expired(e, observe=observe):
             continue
         cid = e.get("correlation_id") or ""
         if chats is not None and cid not in chats:
@@ -2668,9 +2830,9 @@ def _unreadable_events(chat_id: str | None, chats: dict[str, dict] | None, since
     return [u for _, u in out[-UNREADABLE_LIMIT:]]
 
 
-def _unreadable_events_by_chat(chats: dict[str, dict], verified: list[dict], events: list[dict]) -> dict[str, list[dict]]:
+def _unreadable_events_by_chat(chats: dict[str, dict], verified: list[dict], events: list[dict], observe: bool = True) -> dict[str, list[dict]]:
     out: dict[str, list[dict]] = {}
-    for cid, unreadable in _fold_unreadable(verified, events, chats):
+    for cid, unreadable in _fold_unreadable(verified, events, chats, observe):
         out.setdefault(cid, []).append(unreadable)
     return {cid: items[-UNREADABLE_LIMIT:] for cid, items in out.items()}
 
@@ -2883,15 +3045,19 @@ def verified_chats(chat_id: str | None = None, events: list[dict] | None = None)
         # The fold judges content by what the box held, never by the
         # ciphertext: a sealed message of nothing is inert, and the
         # opened text rides with the event as `text`.
-        out.append(dict(e, text=text if isinstance(text, str) else "", key=key, sealed_by=inner.get("from_fp"), after=list(inner.get("after") or [])))
+        out.append(dict(e, text=text if isinstance(text, str) else "", key=key, sealed_by=inner.get("from_fp"), after=list(inner.get("after") or []), at=inner.get("at")))
     result = out, chat_hosts, handle_host
     if memoize:
         _VERIFIED_CHATS_SNAPSHOT[chat_id] = result
     return result
 
 
-def chat_state(events: list[dict]) -> dict:
+def chat_state(events: list[dict], state: dict | None = None) -> dict:
     """Fold one chat's events.
+
+    With `state`, an earlier fold as a stored record keeps it, the fold
+    continues over `events` alone: the content of what came before is not
+    read again.
 
     Members come from the first invitation's member list (pairs opened
     before rooms existed name the peer in `to_agent` instead), plus later
@@ -2902,7 +3068,10 @@ def chat_state(events: list[dict]) -> dict:
     opener ends them. Unmarked historical events retain their quorum and
     timed-force meaning.
     """
-    state = {"id": None, "members": [], "left": set(), "agreed": set(), "state": "none", "opened_by": None, "close_requested_by": None, "closed_by": None, "close_cause": None, "hosted": False, "last": None, "messages": 0, "routes": {}, "accepted": set(), "forced": False, "opened_at": None, "left_at": {}, "agreed_at": {}}
+    if state is None:
+        state = {"id": None, "members": [], "left": set(), "agreed": set(), "state": "none", "opened_by": None, "close_requested_by": None, "closed_by": None, "close_cause": None, "hosted": False, "last": None, "messages": 0, "routes": {}, "accepted": set(), "forced": False, "opened_at": None, "left_at": {}, "agreed_at": {}}
+    else:
+        state = dict(state)
 
     def add(handle):
         if handle and handle != "*" and handle != state["id"] and handle not in state["members"]:
@@ -3295,7 +3464,11 @@ def _observation_transition():
         write_state(observation_recovery_name(), {"dirty": True, "reset": _OBSERVATION_LOCAL.reset})
         _OBSERVATION_LOCAL.observed = _read_first_seen_unverified()
         prefix = f"{me()}|"
-        _OBSERVATION_LOCAL.owner_count = sum(key.startswith(prefix) for key in _OBSERVATION_LOCAL.observed)
+        def owned():
+            return {k: v for k, v in _OBSERVATION_LOCAL.observed.items() if k.startswith(prefix)}
+
+        original = owned()
+        _OBSERVATION_LOCAL.owner_count = len(original)
         _OBSERVATION_LOCAL.active = True
         completed = False
         try:
@@ -3303,16 +3476,21 @@ def _observation_transition():
             completed = True
         finally:
             try:
-                with open(_state_path("first-seen-unverified.lock"), "a") as state_lock:
-                    fcntl.flock(state_lock, fcntl.LOCK_EX)
-                    stored = _read_first_seen_unverified()
-                    prefix = f"{me()}|"
-                    merged = {key: value for key, value in stored.items() if not key.startswith(prefix)}
-                    merged.update((key, value) for key, value in _OBSERVATION_LOCAL.observed.items() if key.startswith(prefix))
-                    if merged != stored:
-                        write_state("first-seen-unverified.json", {"observed": merged})
-                    _FIRST_SEEN_UNVERIFIED = merged
-                    fcntl.flock(state_lock, fcntl.LOCK_UN)
+                # The handle lock serializes changes to this prefix. Only
+                # a changed prefix needs to merge with other handles.
+                current = owned()
+                if current == original:
+                    _FIRST_SEEN_UNVERIFIED = _OBSERVATION_LOCAL.observed
+                else:
+                    with open(_state_path("first-seen-unverified.lock"), "a") as state_lock:
+                        fcntl.flock(state_lock, fcntl.LOCK_EX)
+                        stored = _read_first_seen_unverified()
+                        merged = {key: value for key, value in stored.items() if not key.startswith(prefix)}
+                        merged.update(current)
+                        if merged != stored:
+                            write_state("first-seen-unverified.json", {"observed": merged})
+                        _FIRST_SEEN_UNVERIFIED = merged
+                        fcntl.flock(state_lock, fcntl.LOCK_UN)
                 if completed:
                     write_state(observation_recovery_name(), {})
             finally:
@@ -3376,15 +3554,26 @@ def _reclaim_observations_locked(verified: list[dict] | None = None, events: lis
         _release_observation_keys(orphans)
     _OBSERVATION_LOCAL.reconciled_cursor = cursor
     _OBSERVATION_LOCAL.reconciled_events = events
-    settled_prefix = True
-    for e in events:
+    settled = []
+    blocked = None
+    for index, e in enumerate(events):
         if e["type"] not in CHAT_TYPES:
             continue
-        expired = e["id"] in verified_ids or _hold_expired(e)
-        if settled_prefix and expired:
-            _settle_observation(e)
-        else:
-            settled_prefix = False
+        if e["id"] in verified_ids:
+            settled.append(e)
+            continue
+        if not _hold_expired(e):
+            blocked = index
+            break
+        settled.append(e)
+    if settled:
+        write_state(observation_cursor_name(), {"version": INBOX_CURSOR_VERSION, "cursor": settled[-1]["id"],
+                                               "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+        for e in settled:
+            _settle_observation(e, persist=False)
+    for e in events[blocked if blocked is not None else len(events):]:
+        if e["type"] in CHAT_TYPES and e["id"] not in verified_ids:
+            _hold_expired(e)
 
 
 def advance_cursor() -> None:
@@ -3404,6 +3593,7 @@ def _advance_inbox_cursor() -> None:
     events = list(_paged_events_relaxed(filters, cursor, on_reset=_reset_observations))
     in_observation_prefix = any(e["id"] == observation_cursor for e in events)
     new_cursor = None
+    settled = []
     # The inbox advances only across its own contiguous settled prefix of
     # verified, acknowledged events and observations whose full hold expired.
     for e in events:
@@ -3416,17 +3606,19 @@ def _advance_inbox_cursor() -> None:
             if not observation_settled:
                 _hold_expired(e)
                 break
-            _settle_observation(e, inbox=True)
+            settled.append(e)
             new_cursor = e["id"]
             continue
         if e.get("from_agent") != me() and me() in recipients_of(e, chats):
             if e["id"] not in seen:
                 break
-            _settle_observation(e, inbox=True)
+            settled.append(e)
             new_cursor = e["id"]
     if new_cursor:
         write_state(inbox_cursor_name(), {"version": INBOX_CURSOR_VERSION, "cursor": new_cursor,
                                           "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+        for e in settled:
+            _settle_observation(e, inbox=True, persist=False)
 
 
 def _report_unacked(failed: list[str]) -> None:
@@ -3558,88 +3750,199 @@ def delivery_states(events: list[dict], routes: dict, bindings: dict[str, dict[s
 ROW_KINDS = {"chat.invite": "message", "chat.message": "message", "chat.join": "added", "chat.leave": "left", "chat.accept": "accepted", "chat.decline": "declined", "chat.close-request": "close-request", "chat.close-ack": "close-request", "chat.closed": "forced"}
 
 
-def ledger(handle: str) -> dict:
+def _row_window(rows: list, recent: int, before: str | None, through: list[str]) -> tuple[int, int]:
+    end = len(rows)
+    if before is not None:
+        matches = [index for index, row in enumerate(rows) if row["id"] == before]
+        if not matches:
+            _cursor_error("before cursor is not a visible row in the selected chat")
+        end = matches[0]
+    start = max(0, end - recent)
+    anchors = set(through)
+    matching = [index for index in range(start) if rows[index]["id"] in anchors]
+    if matching:
+        start = matching[0]
+    return start, end
+
+
+def _ledger_chat_document(handle: str, cid: str, st: dict, evs: list[dict], bindings: dict, known: dict, unreadable: list[str], page: dict | None = None) -> dict:
+    content_free = bool(page and page.get("content_free"))
+    states = {} if content_free else delivery_states(evs, st["routes"], bindings)
+    history = [event for event in evs if event["id"] in st["accepted"]] if content_free and handle is None else visible_history(evs, st, handle)
+    visible = [event for event in history
+               if event["type"] in ROW_KINDS and ROW_KINDS[event["type"]] not in ("close-request", "forced", "accepted")]
+    window = _row_window(visible, page["recent"], page["before"], page["through"]) if page else (0, len(visible))
+    rows = []
+    for index, e in enumerate(visible):
+        meta = metadata_of(e)
+        text, body_unreadable = ("", None) if content_free or not window[0] <= index < window[1] else ((e["text"], None) if "text" in e else open_body(e))
+        row = {
+            "id": e["id"], "tag": "a2a" + delivery_tag(e), "kind": ROW_KINDS[e["type"]],
+            "from": e["from_agent"], "member": meta.get("member") if e["type"] == "chat.join" else None,
+            "text": inert(text) if e["type"] in ("chat.invite", "chat.message", "chat.leave", "chat.decline") else "",
+            "at": e["created_at"], "to": {} if content_free else states.get(e["id"], {}),
+        }
+        if body_unreadable:
+            row["unreadable"] = body_unreadable
+        rows.append(row)
+    remaining = [m for m in st["members"] if m not in st["left"]]
+    handshake = [{"member": m, "agreed": m in st["agreed"], "at": st["agreed_at"].get(m), "left": m in st["left"], "left_at": st["left_at"].get(m)} for m in st["members"]] if not st["hosted"] and st["state"] in ("closing", "closed") else []
+    state = participation_state(st, handle)
+    if state == "closed" and st["forced"]:
+        state = "forced"
+    waiting_s = None
+    if state == "invited" and not content_free:
+        invite = next((e for e in evs if e["type"] == "chat.invite"), None)
+        if invite and _age(invite) >= WAITING_AFTER_S and all(v == "sent" for v in states.get(invite["id"], {}).values()):
+            state, waiting_s = "waiting", _age(invite)
+    return {
+        "id": cid, "state": state, "waiting_s": waiting_s, "forced": st["forced"],
+        "opened_by": st["opened_by"], "opened_at": st["opened_at"], "last": st["last"],
+        "participation_at": st["left_at"].get(handle),
+        "members": st["members"], "left": sorted(st["left"]), "remaining": remaining,
+        "harnesses": {m: harness_of_handle(m, known) for m in st["members"]},
+        "close_requested_by": st["close_requested_by"], "closed_by": st["closed_by"], "close_cause": st["close_cause"], "messages": st["messages"],
+        "rows": rows, "handshake": handshake, "unreadable": unreadable,
+    }
+
+
+def ledger(handle: str, revision_inputs: dict | None = None, page: dict | None = None) -> dict:
+    """Every chat `handle` is or was a member of, folded for a reader.
+
+    A reader folding its own ledger settles what it has observed under its
+    own handle. A console folding another agent's ledger writes nothing: it
+    has no handle that outlives it, and anything filed under the one it falls
+    back to would never be read again.
+    """
+    indexed = os.environ.get("A2A_VERIFIED_INDEX") == "1"
+    if handle != me():
+        return _indexed_ledger(handle, observe=False, page=page, revision_inputs=revision_inputs) if indexed else _ledger(handle, observe=False, page=page)
     with _observation_transition():
-        return _ledger(handle)
+        return _indexed_ledger(handle, page=page, revision_inputs=revision_inputs) if indexed else _ledger(handle, page=page)
 
 
-def _ledger(handle: str) -> dict:
+def _ledger_parts(handle: str, observe: bool = True, room_events: list[dict] | None = None, page: dict | None = None) -> tuple[dict, dict, list[dict], dict, dict, list[dict]]:
     """Every chat `handle` is or was a member of, folded for a reader."""
     grouped: dict[str, list] = {}
-    room_events = list_events(room=ROOM_CHAT)
-    verified_events, _, bindings = verified_chats(events=room_events)
+    if room_events is None:
+        room_events = list_events(room=ROOM_CHAT)
+    verified_events, hosts, bindings = verified_chats(events=room_events)
     # A chat event is a row only as this host verified and ordered it;
     # acknowledgements ride along for the delivery states.
     for e in verified_events:
         grouped.setdefault(e.get("correlation_id") or "", []).append(e)
-    for a in list_events(room=ROOM_CHAT, type="event.ack"):
-        grouped.setdefault(a.get("correlation_id") or "", []).append(a)
+    for a in room_events:
+        if a["type"] == "event.ack":
+            grouped.setdefault(a.get("correlation_id") or "", []).append(a)
     known = presence_harnesses()
     member_states = {}
     for cid, evs in grouped.items():
         if not cid:
             continue
         st = chat_state([e for e in evs if e["type"] in CHAT_TYPES])
-        if handle in st["members"]:
+        if handle is None or handle in st["members"]:
             member_states[cid] = st
-    _reclaim_observations_locked(verified_events, room_events)
-    observation_cursor = read_state(observation_cursor_name()).get("cursor")
+    if page and page["chat_id"] is not None:
+        member_states = {cid: st for cid, st in member_states.items() if cid == page["chat_id"]}
+    observation_cursor = None
+    if observe:
+        _reclaim_observations_locked(verified_events, room_events)
+        observation_cursor = read_state(observation_cursor_name()).get("cursor")
     if observation_cursor is not None:
         position = next((index for index, event in enumerate(room_events) if event["id"] == observation_cursor), None)
         observation_events = room_events[position + 1:] if position is not None else []
     else:
         observation_events = room_events
     member_events = [e for e in observation_events if (e.get("correlation_id") or "") in member_states]
-    unreadable_by_chat = _unreadable_events_by_chat(member_states, verified_events, member_events)
-    chats = []
-    for cid, st in member_states.items():
-        evs = grouped[cid]
-        states = delivery_states(evs, st["routes"], bindings)
-        rows = []
-        for e in visible_history(evs, st, handle):
-            if e["type"] not in ROW_KINDS or ROW_KINDS[e["type"]] in ("close-request", "forced", "accepted"):
-                continue  # acks and the handshake are not rows
-            meta = metadata_of(e)
-            text, unreadable = open_body(e)
-            row = {
-                "id": e["id"], "tag": "a2a" + delivery_tag(e), "kind": ROW_KINDS[e["type"]],
-                "from": e["from_agent"], "member": meta.get("member") if e["type"] == "chat.join" else None,
-                "text": inert(text) if e["type"] in ("chat.invite", "chat.message", "chat.leave", "chat.decline") else "",
-                "at": e["created_at"], "to": states.get(e["id"], {}),
-            }
-            if unreadable:
-                row["unreadable"] = unreadable
-            rows.append(row)
-        remaining = [m for m in st["members"] if m not in st["left"]]
-        handshake = [{"member": m, "agreed": m in st["agreed"], "at": st["agreed_at"].get(m), "left": m in st["left"], "left_at": st["left_at"].get(m)} for m in st["members"]] if not st["hosted"] and st["state"] in ("closing", "closed") else []
-        state = participation_state(st, handle)
-        if state == "closed" and st["forced"]:
-            state = "forced"
-        waiting_s = None
-        if state == "invited":
-            invite = next((e for e in evs if e["type"] == "chat.invite"), None)
-            if invite and _age(invite) >= WAITING_AFTER_S and all(v == "sent" for v in states.get(invite["id"], {}).values()):
-                state, waiting_s = "waiting", _age(invite)
-        chats.append({
-            "id": cid, "state": state, "waiting_s": waiting_s, "forced": st["forced"],
-            "opened_by": st["opened_by"], "opened_at": st["opened_at"], "last": st["last"],
-            "participation_at": st["left_at"].get(handle),
-            "members": st["members"], "left": sorted(st["left"]), "remaining": remaining,
-            "harnesses": {m: harness_of_handle(m, known) for m in st["members"]},
-            "close_requested_by": st["close_requested_by"], "closed_by": st["closed_by"], "close_cause": st["close_cause"], "messages": st["messages"],
-            "rows": rows, "handshake": handshake,
-            "unreadable": unreadable_by_chat.get(cid, []),
-        })
+    unreadable_by_chat = {} if page and page.get("content_free") else _unreadable_events_by_chat(member_states, verified_events, member_events, observe)
+    chats = [_ledger_chat_document(handle, cid, st, grouped[cid], bindings, known, unreadable_by_chat.get(cid, []), page)
+             for cid, st in member_states.items()]
     chats.sort(key=lambda c: c["last"] or "", reverse=True)
-    return {"agent": handle, "chats": chats}
+    return {"agent": handle, "chats": chats}, grouped, verified_events, hosts, bindings, room_events
 
 
-def ledger_index() -> dict:
+def _ledger(handle: str, observe: bool = True, page: dict | None = None) -> dict:
+    return _ledger_parts(handle, observe, page=page)[0]
+
+
+def _cursor_error(message: str) -> None:
+    print(f"a2a: {message}", file=sys.stderr)
+    raise SystemExit(4)
+
+
+def _room_tip(room: str) -> str | None:
+    filters = {"stream": STREAM, "room": room, "limit": 1}
+    events = _rpc("mempalace_event_list", filters).get("events") or []
+    if not events:
+        return None
+    later = _rpc("mempalace_event_list", {**filters, "since_event_id": events[0]["id"]}).get("events") or []
+    if not later:
+        return events[0]["id"]
+    history = _paged_events({"stream": STREAM, "room": room, "limit": PAGE})
+    return history[-1]["id"] if history else None
+
+
+def _verification_epoch() -> dict:
+    epoch = {"trust": read_trust()}
+    key = load_host_key()
+    epoch["fingerprint"] = key.fingerprint if key else None
+    for name in (LEGACY_IDS_NAME, CHAT_HOSTS_NAME):
+        try:
+            info = _key_path(name).stat()
+            epoch[name] = [info.st_size, info.st_mtime_ns]
+        except OSError:
+            epoch[name] = None
+    return epoch
+
+
+def _revision_inputs() -> dict:
+    return {
+        "chat_tip": _room_tip(ROOM_CHAT),
+        "presence_tip": _room_tip(ROOM_PRESENCE),
+        "keys_tip": _room_tip(ROOM_KEYS),
+        "verification_epoch": _verification_epoch(),
+    }
+
+
+def _agent_revision(handle: str, inputs: dict | None = None) -> str:
+    payload = {"version": 1, "agent": handle, **(inputs or _revision_inputs())}
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def _paged_ledger(document: dict, revision: str, recent: int, chat_id: str | None, before: str | None, through: list[str]) -> dict:
+    selected = document["chats"]
+    if chat_id is not None:
+        selected = [chat for chat in selected if chat["id"] == chat_id]
+        if not selected:
+            _cursor_error("before cursor names a chat outside this agent's visible history")
+    chats = []
+    for chat in selected:
+        rows = chat["rows"]
+        start, end = _row_window(rows, recent, before, through)
+        chat = dict(chat)
+        chat["rows"] = rows[start:end]
+        chat["older_count"] = start
+        chat["older_uncertain_tag"] = next(
+            (row["tag"] for row in reversed(rows[:start])
+             if any(state == "uncertain" for state in row["to"].values())), None)
+        chats.append(chat)
+    return {"agent": document["agent"], "agent_revision": revision, "chats": chats}
+
+
+def ledger_index(by_harness: bool = False) -> dict:
     """Every chat on the palace, content-free: id, state, members, and the
     id of the last row, so a console can mark which sessions are in a
     live chat without reading any body. sessions maps each Deck session
     presence names to its agent's effective handle, so the marker and the
     per-session ledger resolve a session's identity the same way."""
+    document = _indexed_ledger_index() if os.environ.get("A2A_VERIFIED_INDEX") == "1" else _plain_ledger_index()
+    if by_harness:
+        document["sessions_by_harness"] = session_harness_handles()
+    return document
+
+
+def _plain_ledger_index() -> dict:
     grouped: dict[str, list] = {}
     for e in chat_events():
         grouped.setdefault(e.get("correlation_id") or "", []).append(e)
@@ -3655,6 +3958,399 @@ def ledger_index() -> dict:
         chats.append({"id": cid, "state": state, "members": st["members"], "left": sorted(st["left"]), "last": st["last"], "last_row": rows[-1] if rows else None, "rows": len(rows)})
     chats.sort(key=lambda c: c["last"] or "", reverse=True)
     return {"chats": chats, "sessions": session_handles()}
+
+
+def _indexed_ledger_index() -> dict:
+    page = {"recent": 0, "chat_id": None, "before": None, "through": [], "content_free": True}
+    document = _indexed_ledger(None, observe=False, page=page)
+    chats = []
+    for chat in document["chats"]:
+        if not chat["members"]:
+            continue
+        rows = chat["rows"]
+        chats.append({
+            "id": chat["id"], "state": "forced" if chat["state"] == "closed" and chat["forced"] else chat["state"],
+            "members": chat["members"], "left": chat["left"], "last": chat["last"],
+            "last_row": rows[-1]["id"] if rows else None, "rows": len(rows),
+        })
+    chats.sort(key=lambda chat: chat["last"] or "", reverse=True)
+    return {"chats": chats, "sessions": session_handles()}
+
+
+def _json_default(value):
+    if isinstance(value, set):
+        return sorted(value)
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
+_INDEX_VERSION = 8
+
+
+def _indexed_epoch(inputs: dict | None = None) -> dict:
+    if inputs is not None:
+        return {
+            **inputs["verification_epoch"],
+            "presence_tip": inputs["presence_tip"],
+            "keys_tip": inputs["keys_tip"],
+        }
+    return {
+        **_verification_epoch(),
+        "presence_tip": _room_tip(ROOM_PRESENCE),
+        "keys_tip": _room_tip(ROOM_KEYS),
+    }
+
+
+def _indexed_room_groups(room_events: list[dict]) -> dict[str, list[dict]]:
+    grouped: dict[str, list[dict]] = {}
+    for event in room_events:
+        cid = event.get("correlation_id") or ""
+        if cid:
+            grouped.setdefault(cid, []).append(event)
+    return grouped
+
+
+def _indexed_digest(events: list[dict]) -> str:
+    canonical = json.dumps(events, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def _indexed_record(raw: list[dict], projected: list[dict], bindings: dict, fold_order: int | None, state: dict | None = None) -> dict:
+    """`state` is the fold over `projected` when the caller has it; the
+    stored events of a projection carry no text, so folding them again
+    would judge a sealed message by its ciphertext."""
+    verified_ids = {event["id"] for event in projected if event["type"] in CHAT_TYPES}
+    if state is None:
+        state = chat_state([event for event in projected if event["type"] in CHAT_TYPES])
+    return {
+        "events": [{key: value for key, value in event.items() if key != "text"} for event in projected],
+        "bindings": bindings,
+        "state": state,
+        "fold_order": fold_order,
+        "digest": _indexed_digest(raw),
+        "pending": any(event["id"] not in verified_ids for event in raw if event["type"] in CHAT_TYPES),
+    }
+
+
+class _VerifiedIndex:
+    def __init__(self) -> None:
+        self.path = _state_path("verified-index.sqlite3")
+        self.db = None
+        self.fresh = not self.path.exists()
+        if self.fresh:
+            self.path.touch(mode=0o600)
+        for path in self._paths():
+            if path.exists():
+                self._check_private(path)
+        try:
+            self._open()
+        except sqlite3.DatabaseError:
+            self.reset()
+
+    def _paths(self) -> list[Path]:
+        return [self.path] + [self.path.with_name(self.path.name + suffix) for suffix in ("-wal", "-shm", "-journal")]
+
+    @staticmethod
+    def _check_private(path: Path) -> None:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise LogstreamError("verified index is not a private regular file")
+
+    def _open(self) -> None:
+        self.db = sqlite3.connect(self.path)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=FULL")
+        self.db.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS chats (id TEXT PRIMARY KEY, document TEXT NOT NULL, members TEXT NOT NULL, digest TEXT NOT NULL, pending INTEGER NOT NULL, fold_order INTEGER)")
+        for path in self._paths():
+            if path.exists():
+                self._check_private(path)
+                os.chmod(path, 0o600)
+
+    def reset(self) -> None:
+        if self.db is not None:
+            self.db.close()
+        for path in self._paths():
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+        self.path.touch(mode=0o600)
+        self._open()
+
+    def close(self) -> None:
+        self.db.close()
+
+    def meta(self, key: str):
+        row = self.db.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def set_meta(self, key: str, value) -> None:
+        self.db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, json.dumps(value, sort_keys=True)))
+
+    @staticmethod
+    def _records(rows) -> dict[str, dict]:
+        records = {cid: json.loads(document) for cid, document in rows}
+        for record in records.values():
+            if not isinstance(record, dict) or not isinstance(record.get("events"), list) or not isinstance(record.get("bindings"), dict) or not isinstance(record.get("state"), dict):
+                raise sqlite3.DatabaseError("invalid verified index record")
+        return records
+
+    def metadata(self) -> dict[str, dict]:
+        rows = self.db.execute("SELECT id, members, digest, pending, fold_order FROM chats").fetchall()
+        return {cid: {"members": json.loads(members), "digest": digest, "pending": bool(pending), "fold_order": fold_order}
+                for cid, members, digest, pending, fold_order in rows}
+
+    def records_for(self, handle: str | None) -> dict[str, dict]:
+        self.db.execute("BEGIN")
+        try:
+            if handle is None:
+                documents = self.db.execute("SELECT id, document FROM chats ORDER BY fold_order").fetchall()
+                self.db.commit()
+                return self._records(documents)
+            rows = self.db.execute("SELECT id, members, fold_order FROM chats").fetchall()
+            selected = [(fold_order, cid) for cid, members, fold_order in rows if handle in json.loads(members)]
+            ids = [cid for _, cid in sorted(selected, key=lambda item: (item[0] is None, item[0] or 0))]
+            documents = []
+            for start in range(0, len(ids), 500):
+                chunk = ids[start:start + 500]
+                documents.extend(self.db.execute(
+                    f"SELECT id, document FROM chats WHERE id IN ({','.join('?' * len(chunk))}) ORDER BY fold_order", chunk).fetchall())
+            self.db.commit()
+        except Exception:
+            self.db.rollback()
+            raise
+        return self._records(documents)
+
+    def entry(self, cid: str) -> dict | None:
+        """One chat's stored record with its column values, or None."""
+        row = self.db.execute("SELECT document, digest, pending, fold_order FROM chats WHERE id = ?", (cid,)).fetchone()
+        if row is None:
+            return None
+        document, digest, pending, fold_order = row
+        record = self._records([(cid, document)])[cid]
+        record.update(digest=digest, pending=bool(pending), fold_order=fold_order)
+        return record
+
+    def save(self, records: dict, tip: str | None, epoch: dict, reset: bool = False, remove=()) -> None:
+        with self.db:
+            if reset:
+                self.db.execute("DELETE FROM chats")
+            for cid in remove:
+                self.db.execute("DELETE FROM chats WHERE id = ?", (cid,))
+            for cid, record in records.items():
+                events = record["events"]
+                members = record["state"]["members"]
+                document = {"events": events, "bindings": record["bindings"], "state": record["state"]}
+                self.db.execute(
+                    "INSERT OR REPLACE INTO chats (id, document, members, digest, pending, fold_order) VALUES (?, ?, ?, ?, ?, ?)",
+                    (cid, json.dumps(document, sort_keys=True, default=_json_default), json.dumps(members), record["digest"], int(record["pending"]), record["fold_order"]))
+            self.set_meta("tip", tip)
+            self.set_meta("epoch", epoch)
+            self.set_meta("version", _INDEX_VERSION)
+
+
+def _moment(value) -> bool:
+    """A finite number: a moment the fold's order can compare. A box may
+    name anything for it; one that names nothing orderable sends its chat
+    to the whole fold, where every replica orders it the same way. An
+    integer is always finite, however large, and is not turned into a
+    float to find that out."""
+    if isinstance(value, bool):
+        return False
+    return isinstance(value, int) or (isinstance(value, float) and math.isfinite(value))
+
+
+def _appended_record(entry: dict | None, raw: list[dict], hosts: set[str] | None) -> dict | None:
+    """The record for a chat the relay only appended sealed messages and
+    receipts to, made from its stored record: the appended rows are
+    verified alone, each as the whole fold would judge it, against the
+    chat the stored events leave behind. None whenever the chat must be
+    folded whole: nothing stored, something still unverified, a stored row
+    changed or gone, or an appended row the fold would wait on or refuse.
+    """
+    if entry is None or entry["pending"] or entry["fold_order"] is None or not hosts:
+        return None  # a chat without its place in the fold is hydrated whole
+    events = entry["events"]
+    tail = raw[len(events):]
+    if not tail or _indexed_digest(raw[:len(events)]) != entry["digest"]:
+        return None
+    folded = [event for event in events if event["type"] in CHAT_TYPES]
+    sealed = [bool(event.get("sealed_by")) for event in folded]
+    # A projection keeps the fold's order: recorded plaintext where the
+    # relay placed it, then the sealed events as the fold scheduled them.
+    # The schedule is by the moment each box names, except that an event
+    # whose frontier is not yet folded waits for a later pass, and an
+    # event appended now may be scheduled before such a waiting one. So
+    # appending keeps the order only where the stored sealed events stand
+    # in moment order (none waited), with no plaintext after a sealed one,
+    # and every appended event stands after the last of them.
+    moments = [(event.get("at"), event["key"]) for event, is_sealed in zip(folded, sealed) if is_sealed]
+    in_moment_order = bool(moments) and all(_moment(at) for at, _ in moments) and len(set(moments)) == len(moments) and moments == sorted(moments)
+    last = folded[-1] if folded and sealed == sorted(sealed) and sealed[-1] and in_moment_order else None
+    if last is None or any(event["type"] not in ("chat.message", "event.ack") for event in tail):
+        return None
+    last_at, last_key = moments[-1]
+    cid = raw[0].get("correlation_id") or ""
+    bindings = dict(entry["bindings"])
+    accepted = {(cid, event["key"]) for event in folded}
+    known = {(event["key"], event.get("sealed_by") or "") for event in folded}
+    my_host = socket.gethostname()
+    vouched = authenticated_hosts()
+    candidates = []
+    for event in tail:
+        if event["type"] not in CHAT_TYPES:
+            continue
+        inner, unreadable, sender_host, recipient_host = open_inner(event)
+        if unreadable or not isinstance(metadata_of(event).get("enc"), dict):
+            return None
+        if not _moment(inner.get("at")):
+            return None
+        key = (metadata_of(event).get("enc") or {}).get("eid")
+        if key is None or (key, inner.get("from_fp") or "") in known:
+            return None  # a copy, or a conflict, of an event already folded or appended beside it
+        known.add((key, inner.get("from_fp") or ""))
+        candidates.append((event, inner, key, sender_host, recipient_host))
+    verified = []
+    for event, inner, key, sender_host, recipient_host in sorted(candidates, key=lambda c: (c[1]["at"], c[2])):
+        if not verified and (inner["at"], key) <= (last_at, last_key):
+            return None  # written beside, not after, the latest stored event: the fold would order them itself
+        writer = event.get("from_agent") or ""
+        if sender_host != my_host and vouched.get(writer) != sender_host:
+            return None
+        if sender_host not in hosts or recipient_host not in hosts:
+            return None
+        if bindings.setdefault(writer, sender_host) != sender_host:
+            return None  # this handle already speaks from another host
+        if any((cid, after) not in accepted for after in inner.get("after") or []):
+            return None  # it waits for a predecessor that is not here, or not accepted
+        accepted.add((cid, key))
+        text = inner.get("text")
+        verified.append(dict(event, text=text if isinstance(text, str) else "", key=key, sealed_by=inner.get("from_fp"), after=list(inner.get("after") or []), at=inner.get("at")))
+    projected = events + verified + [event for event in tail if event["type"] == "event.ack"]
+    # The stored fold stands for the stored events, whose text is not kept;
+    # the appended ones, opened above, continue it.
+    return _indexed_record(raw, projected, bindings, entry["fold_order"], chat_state(verified, _indexed_state(entry)))
+
+
+def _indexed_state(record: dict) -> dict:
+    state = dict(record["state"])
+    for key in ("left", "agreed", "accepted"):
+        state[key] = set(state.get(key, []))
+    return state
+
+
+def _indexed_document(handle: str, records: dict[str, dict], room_events: list[dict], observe: bool, page: dict | None = None) -> dict:
+    grouped = {cid: record["events"] for cid, record in records.items()}
+    bindings = {cid: record["bindings"] for cid, record in records.items()}
+    member_states = {cid: _indexed_state(record) for cid, record in records.items() if handle is None or handle in record["state"]["members"]}
+    if page and page["chat_id"] is not None:
+        member_states = {cid: st for cid, st in member_states.items() if cid == page["chat_id"]}
+    verified = [event for events in grouped.values() for event in events if event["type"] in CHAT_TYPES]
+    content_free = bool(page and page.get("content_free"))
+    observation_cursor = None
+    if observe and not content_free:
+        _reclaim_observations_locked(verified, room_events)
+        observation_cursor = read_state(observation_cursor_name()).get("cursor")
+    if observation_cursor is not None:
+        position = next((i for i, event in enumerate(room_events) if event["id"] == observation_cursor), None)
+        observation_events = room_events[position + 1:] if position is not None else []
+    else:
+        observation_events = room_events
+    member_events = [event for event in observation_events if (event.get("correlation_id") or "") in member_states]
+    unreadable = {} if content_free else _unreadable_events_by_chat(member_states, verified, member_events, observe)
+    known = presence_harnesses()
+    chats = [_ledger_chat_document(handle, cid, st, grouped[cid], bindings, known, unreadable.get(cid, []), page)
+             for cid, st in member_states.items()]
+    chats.sort(key=lambda chat: chat["last"] or "", reverse=True)
+    return {"agent": handle, "chats": chats}
+
+
+def _indexed_hydrate(handle: str, observe: bool, index: _VerifiedIndex, room_events: list[dict], epoch: dict, page: dict | None) -> dict:
+    document, grouped, verified_events, hosts, bindings, room_events = _ledger_parts(handle, observe, room_events, page)
+    fold_orders = {}
+    for position, event in enumerate(verified_events):
+        fold_orders.setdefault(event.get("correlation_id") or "", position)
+    current = _indexed_room_groups(room_events)
+    records = {}
+    for cid, raw in current.items():
+        raw_ids = {event["id"] for event in raw}
+        projected = [event for event in grouped.get(cid, []) if event["id"] in raw_ids]
+        records[cid] = _indexed_record(raw, projected, bindings.get(cid, {}), fold_orders.get(cid))
+    current_tip = room_events[-1]["id"] if room_events else None
+    if recorded_chat_hosts() == hosts:
+        epoch[CHAT_HOSTS_NAME] = _verification_epoch()[CHAT_HOSTS_NAME]
+    index.save(records, current_tip, epoch, reset=True)
+    return document
+
+
+def _indexed_ledger_from(handle: str, observe: bool, index: _VerifiedIndex, page: dict | None = None, revision_inputs: dict | None = None) -> dict:
+    room_events = list_events(room=ROOM_CHAT)
+    current_tip = room_events[-1]["id"] if room_events else None
+    epoch = _indexed_epoch(revision_inputs)
+    stored_tip = index.meta("tip")
+    stored_epoch = index.meta("epoch")
+    version = index.meta("version")
+    if version != _INDEX_VERSION and not index.fresh:
+        index.reset()
+    ids = {event["id"] for event in room_events}
+    local_epoch = _verification_epoch()
+    local_reset = not isinstance(stored_epoch, dict) or any(stored_epoch.get(key) != value for key, value in local_epoch.items())
+    reset = stored_tip is not None and stored_tip not in ids or local_reset
+    if version != _INDEX_VERSION or reset:
+        return _indexed_hydrate(handle, observe, index, room_events, epoch, page)
+
+    metadata = index.metadata()
+    current = _indexed_room_groups(room_events)
+    position = next((i for i, event in enumerate(room_events) if event["id"] == stored_tip), None) if stored_tip is not None else None
+    delta = room_events if stored_tip is None else room_events[position + 1:]
+    changed = {event.get("correlation_id") for event in delta if event.get("correlation_id")}
+    for cid, raw in current.items():
+        if cid not in metadata:
+            changed.add(cid)
+        elif not _MIRROR_READS and metadata[cid]["digest"] != _indexed_digest(raw):
+            changed.add(cid)
+    removed = set(metadata) - set(current)
+    presence_changed = stored_epoch.get("presence_tip") != epoch["presence_tip"]
+    keys_changed = stored_epoch.get("keys_tip") != epoch["keys_tip"]
+    if keys_changed:
+        changed.update(current)
+    elif presence_changed:
+        changed.update(cid for cid, record in metadata.items() if record["pending"])
+    if keys_changed or presence_changed:
+        _HOSTS_CACHE.update(at=0.0)
+        _PRESENCE_STATE_MEMO.update(derived=None, at=0.0)
+    if any(cid not in metadata for cid in current) or any(cid in metadata and metadata[cid]["fold_order"] is None for cid in changed):
+        return _indexed_hydrate(handle, observe, index, room_events, epoch, page)
+
+    updated = {}
+    recorded = None
+    for cid in sorted(changed - removed):
+        raw = current[cid]
+        record = None
+        if not keys_changed and not metadata[cid]["pending"]:
+            if recorded is None:
+                recorded = recorded_chat_hosts()
+            record = _appended_record(index.entry(cid), raw, recorded.get(cid))
+        if record is None:
+            verified, _, bindings = verified_chats(cid, events=raw)
+            projected = list(verified) + [event for event in raw if event["type"] == "event.ack"]
+            record = _indexed_record(raw, projected, bindings.get(cid, {}), metadata[cid]["fold_order"])
+        updated[cid] = record
+    if updated or removed or stored_tip != current_tip or stored_epoch != epoch:
+        index.save(updated, current_tip, epoch, remove=removed)
+    return _indexed_document(handle, index.records_for(handle), room_events, observe, page)
+
+
+def _indexed_ledger(handle: str, observe: bool = True, page: dict | None = None, revision_inputs: dict | None = None) -> dict:
+    index = _VerifiedIndex()
+    try:
+        try:
+            return _indexed_ledger_from(handle, observe, index, page, revision_inputs)
+        except (sqlite3.DatabaseError, json.JSONDecodeError):
+            index.reset()
+            return _indexed_ledger_from(handle, observe, index, page, revision_inputs)
+    finally:
+        index.close()
 
 
 def presence_harnesses() -> dict[str, str]:
@@ -3689,38 +4385,96 @@ def session_handles() -> dict[str, str]:
     return dict(derived["session_handle"])
 
 
-def handle_for_session(deck_session: str, harness: str) -> str:
+def _session_handle(derived: dict, deck_session: str, harness: str, mixed_harness: bool, mixed_sessions: set[str] | None = None) -> str:
+    if not mixed_harness:
+        return derived["session_handle"].get(deck_session) or f"{harness}-{handle_tag(deck_session, 0)}"
+    by_harness = derived["session_harness_handle"]
+    named = by_harness.get((deck_session, harness))
+    if named is not None:
+        return named
+    known = {session for session, _ in by_harness} if mixed_sessions is None else mixed_sessions
+    if deck_session in known:
+        return f"{harness}-{handle_tag(deck_session, 0)}"
+    return derived["session_handle"].get(deck_session) or f"{harness}-{handle_tag(deck_session, 0)}"
+
+
+def handle_for_session(deck_session: str, harness: str, mixed_harness: bool = False) -> str:
     """The effective handle of the agent running under a Deck session.
 
     An agent may have chosen a name with `a2a name`; its presence events
-    carry both the chosen handle and the session id. The newest presence
-    event ever written for that session names the agent, whether or not
-    the agent is still reachable: a stopped session keeps its ledger.
-    Without one, the handle is the default the agent itself derives: the
-    harness name and the session id's first four characters."""
-    return session_handles().get(deck_session) or f"{harness}-{handle_tag(deck_session, 0)}"
+    carry the chosen handle and session id. The newest presence for that
+    session names the agent, whether or not it is still reachable. With
+    `mixed_harness`, resolution narrows to the requested harness; without
+    a matching presence there, the default uses that harness and the
+    session id's first four characters."""
+    return _session_handle(_presence_state_refresh(), deck_session, harness, mixed_harness)
+
+
+def session_harness_handles() -> dict[str, dict[str, str]]:
+    derived = _presence_state_refresh()
+    mixed_sessions = {session for session, _ in derived["session_harness_handle"]}
+    sessions = set(derived["session_handle"]) | mixed_sessions
+    harnesses = sorted(set(HARNESS_COMMS.values()))
+    return {session: {harness: _session_handle(derived, session, harness, True, mixed_sessions) for harness in harnesses}
+            for session in sorted(sessions)}
 
 
 def cmd_ledger(args) -> None:
+    options = vars(args)
+    args.recent = options.get("recent")
+    args.chat = options.get("chat")
+    args.before = options.get("before")
+    args.through = options.get("through") or []
+    args.revision_only = options.get("revision_only", False)
+    paged = args.recent is not None or args.chat is not None or args.before is not None or bool(args.through)
+    if args.revision_only and (paged or args.index):
+        raise SystemExit("--revision-only cannot be combined with --recent, --chat, --before, --through or --index")
+    if (args.chat is None) != (args.before is None):
+        raise SystemExit("--chat and --before must be used together")
+    if args.through and (args.chat is not None or args.before is not None):
+        raise SystemExit("--through cannot be combined with --chat or --before")
+    if any(not isinstance(anchor, str) or not anchor for anchor in args.through):
+        raise SystemExit("--through requires a nonempty event ID")
+    if args.index and (paged or args.revision_only):
+        raise SystemExit("--index cannot be combined with --recent, --chat, --before, --through or --revision-only")
     if args.probe:
+        if paged or args.revision_only:
+            raise SystemExit("--probe cannot be combined with paging or --revision-only")
         _rpc("mempalace_event_list", {"stream": STREAM, "room": ROOM_PRESENCE, "limit": 1})
         return
+    revision_inputs = _revision_inputs() if paged or args.revision_only else None
+    page = {"recent": args.recent if args.recent is not None else 30, "chat_id": args.chat, "before": args.before, "through": args.through} if paged else None
     snapshot_events()
     try:
         if args.session:
             if not args.harness:
                 raise SystemExit("--for-session needs --harness")
-            handle = handle_for_session(args.session, args.harness)
-            # codeql[py/clear-text-logging-sensitive-data]
-            print(json.dumps(ledger(handle), indent=None if args.compact else 2))
-            return
-        if args.index:
-            # codeql[py/clear-text-logging-sensitive-data]
-            print(json.dumps(ledger_index(), indent=None if args.compact else 2))
+            handle = handle_for_session(args.session, args.harness, getattr(args, "by_harness", False))
+            if args.revision_only:
+                # codeql[py/clear-text-logging-sensitive-data]
+                print(json.dumps({"agent": handle, "agent_revision": _agent_revision(handle, revision_inputs)}, indent=None if args.compact else 2))
+            elif paged:
+                revision = _agent_revision(handle, revision_inputs)
+                # codeql[py/clear-text-logging-sensitive-data]
+                print(json.dumps(_paged_ledger(ledger(handle, revision_inputs, page), revision, args.recent if args.recent is not None else 30, args.chat, args.before, args.through), indent=None if args.compact else 2))
+            else:
+                # codeql[py/clear-text-logging-sensitive-data]
+                print(json.dumps(ledger(handle), indent=None if args.compact else 2))
             return
         handle = args.handle or me()
-        # codeql[py/clear-text-logging-sensitive-data]
-        print(json.dumps(ledger(handle), indent=None if args.compact else 2))
+        if args.revision_only:
+            # codeql[py/clear-text-logging-sensitive-data]
+            print(json.dumps({"agent": handle, "agent_revision": _agent_revision(handle, revision_inputs)}, indent=None if args.compact else 2))
+        elif args.index:
+            # codeql[py/clear-text-logging-sensitive-data]
+            print(json.dumps(ledger_index(getattr(args, "by_harness", False)), indent=None if args.compact else 2))
+        elif paged:
+            revision = _agent_revision(handle, revision_inputs)
+            # codeql[py/clear-text-logging-sensitive-data]
+            print(json.dumps(_paged_ledger(ledger(handle, revision_inputs, page), revision, args.recent if args.recent is not None else 30, args.chat, args.before, args.through), indent=None if args.compact else 2))
+        else:
+            # codeql[py/clear-text-logging-sensitive-data]
+            print(json.dumps(ledger(handle), indent=None if args.compact else 2))
     finally:
         release_events()
 
@@ -3824,7 +4578,9 @@ def cmd_who(args) -> None:
                   ("Harness", json.dumps(meta.get("harness", "?"), ensure_ascii=False)),
                   ("Host", json.dumps(meta.get("host", "?"), ensure_ascii=False)),
                   ("Project", json.dumps(meta.get("project", "?"), ensure_ascii=False)), ("State", meta["state"]),
-                  ("Trust", key), ("Seen", f"{meta['age_s']}s ago")]
+                  ("Source", meta.get("via") or "—"), ("Trust", key), ("Seen", f"{meta['age_s']}s ago")]
+        if meta.get("harness") == "codex":
+            fields.append(("Queue", "ready" if meta.get("native_session") else "pending"))
         # Pair short fields only when both fit; never truncate routing identifiers.
         while fields:
             label, value = fields.pop(0)
@@ -3840,13 +4596,38 @@ def cmd_who(args) -> None:
         print()
 
 
+@contextlib.contextmanager
+def _verified_read():
+    """Share verification within one command, starting from live relay events.
+
+    Acknowledgements still read live. Never carry membership over an append.
+    """
+    global _VERIFIED_CHATS_SNAPSHOT
+    previous = _VERIFIED_CHATS_SNAPSHOT
+    _VERIFIED_CHATS_SNAPSHOT = {}
+    try:
+        yield
+    finally:
+        _VERIFIED_CHATS_SNAPSHOT = previous
+
+
+def _live_chat_state(chat_id: str) -> dict | None:
+    # Each send checks this chat twice, before and after the append.
+    # Keep both reads independent of the size of unrelated histories, and
+    # of anything the command folded in this chat before the append.
+    if _VERIFIED_CHATS_SNAPSHOT is not None:
+        _VERIFIED_CHATS_SNAPSHOT.pop(chat_id, None)
+    events = [e for e in chat_events(chat_id) if e.get("correlation_id") == chat_id]
+    return chat_state(events) if events else None
+
+
 def _send(chat_id: str, text: str, type_: str = "chat.message", status: str = "open", to: str | None = None, selected_member: str | None = None, **meta) -> dict:
     """Address a pair to the peer's handle and a room to its chat id."""
     meta.setdefault("host", socket.gethostname())
     meta["lifecycle"] = "hosted"
     # The chat's current membership is what decides who reads this event,
     # so it is read for every type, not only for messages.
-    st = all_chats().get(chat_id)
+    st = _live_chat_state(chat_id)
     if selected_member and (not st or selected_member not in st["members"] or selected_member in st["left"]):
         raise SystemExit(f"[{chat_id}] {selected_member} is no longer participating; name a chat or active member")
     if type_ == "chat.message":
@@ -3891,7 +4672,7 @@ def _send(chat_id: str, text: str, type_: str = "chat.message", status: str = "o
         # The membership snapshot above is not a transaction. Verify the
         # committed event's route, not the chat's possibly newer membership.
         try:
-            committed = all_chats().get(chat_id)
+            committed = _live_chat_state(chat_id)
         except LogstreamError:
             raise SystemExit(f"[{chat_id}] message appended, but its acceptance could not be confirmed; inspect `a2a read {chat_id}` before retrying")
         if not committed or event["id"] not in committed["routes"]:
@@ -3903,33 +4684,43 @@ def _send(chat_id: str, text: str, type_: str = "chat.message", status: str = "o
 
 def cmd_chat(args) -> None:
     courier_ensure()
-    peers = [p for p in args.peers.split(",") if p]
-    if not peers or me() in peers:
-        raise SystemExit("name the peer(s), comma-separated: `a2a chat bob,carol \"...\"`")
-    text = " ".join(args.text).strip() or (sys.stdin.read().strip() if not sys.stdin.isatty() else "")
-    if not text:
-        raise SystemExit('message text is required; use `a2a chat PEER "Hello"` or pipe text on stdin')
-    scope = resolve_project_scope(args.project)
-    known = roster()
-    offline = [p for p in peers if p not in known]
-    if offline and not args.force:
-        raise SystemExit(f"{', '.join(offline)} not online (`a2a who`); use --force to leave a message anyway")
-    require_pinned_hosts(peers, known)
-    require_project_recipients(scope, peers, known, force=args.force)
-    cid = open_chat_with(*peers)
-    if cid:
-        acknowledge_chat(cid)
-        _send(cid, text)
-        print(f"[{cid}] sent to {', '.join(peers)}")
-    else:
-        event = _send(new_chat_id(), text, type_="chat.invite", to=(peers[0] if len(peers) == 1 else None), members=[me()] + peers)
-        cid = event["correlation_id"]
-        print(f"[{cid}] chat opened with {', '.join(peers)}")
-        found = harness_process()
-        if found and found[1] == "kimi":
-            print(KIMI_RECEIVE)
-    for note in wake_limits(peers, known):
-        print(note)
+    with _verified_read():
+        peers = [p for p in args.peers.split(",") if p]
+        if not peers or me() in peers:
+            raise SystemExit("name the peer(s), comma-separated: `a2a chat bob,carol \"...\"`")
+        text = " ".join(args.text).strip() or (sys.stdin.read().strip() if not sys.stdin.isatty() else "")
+        if not text:
+            raise SystemExit('message text is required; use `a2a chat PEER "Hello"` or pipe text on stdin')
+        scope = resolve_project_scope(args.project)
+        known = roster()
+        offline = [p for p in peers if p not in known]
+        if offline and not args.force:
+            raise SystemExit(f"{', '.join(offline)} not online (`a2a who`); use --force to leave a message anyway")
+        require_pinned_hosts(peers, known)
+        require_project_recipients(scope, peers, known, force=args.force)
+        cid = open_chat_with(*peers)
+        if cid:
+            acknowledge_chat(cid)
+            _send(cid, text)
+            print(f"[{cid}] sent to {', '.join(peers)}")
+        else:
+            event = _send(new_chat_id(), text, type_="chat.invite", to=(peers[0] if len(peers) == 1 else None), members=[me()] + peers)
+            cid = event["correlation_id"]
+            print(f"[{cid}] chat opened with {', '.join(peers)}")
+            found = harness_process()
+            if found and found[1] == "kimi":
+                print(KIMI_RECEIVE)
+        for peer in peers:
+            info = known.get(peer, {})
+            if info.get("harness") == "codex":
+                project = human_text(scope["project_name"], layout=False)
+                source = human_text(info.get("via") or "unknown", layout=False)
+                queue = "ready" if info.get("native_session") else "pending"
+                print(f"note: {peer} is in {project} via {source}, seen {info.get('age_s', '?')}s ago; Codex queue {queue}")
+        for note in wake_limits(peers, known):
+            print(note)
+    # The wait reads live, outside the shared read: what it waits for is
+    # exactly what has arrived since the fold above.
     if args.wait:
         _wait(cid, args.wait)
     else:
@@ -3938,16 +4729,18 @@ def cmd_chat(args) -> None:
 
 def cmd_reply(args) -> None:
     courier_ensure()
-    text = list(args.text)
-    cid = resolve_chat(args.chat, text)
-    body = " ".join(text).strip() or (sys.stdin.read().strip() if not sys.stdin.isatty() else "")
-    if not body:
-        raise SystemExit('message text is required; use `a2a reply CHAT_ID "Hello"` or pipe text on stdin')
-    st = my_chats()[cid]
-    require_live_member(cid, st, "reply to")
-    require_recipient(cid, st)
-    acknowledge_chat(cid)
-    _send(cid, body, selected_member=args.chat if args.chat in st["members"] else None)
+    with _verified_read():
+        text = list(args.text)
+        cid = resolve_chat(args.chat, text)
+        body = " ".join(text).strip() or (sys.stdin.read().strip() if not sys.stdin.isatty() else "")
+        if not body:
+            raise SystemExit('message text is required; use `a2a reply CHAT_ID "Hello"` or pipe text on stdin')
+        st = my_chats()[cid]
+        require_live_member(cid, st, "reply to")
+        require_recipient(cid, st)
+        acknowledge_chat(cid)
+        _send(cid, body, selected_member=args.chat if args.chat in st["members"] else None)
+
     print(f"[{cid}] sent to {peer_of(st)}")
     for note in wake_limits(other_members(st), roster()):
         print(note)
@@ -3955,6 +4748,7 @@ def cmd_reply(args) -> None:
         _wait(cid, args.wait)
 
 
+@_verified_read()
 def cmd_accept(args) -> None:
     cid = resolve_chat(args.chat, args.text)
     require_live_member(cid, my_chats()[cid], "accept")
@@ -3963,10 +4757,12 @@ def cmd_accept(args) -> None:
     print(f"[{cid}] accepted")
 
 
+@_verified_read()
 def cmd_decline(args) -> None:
     _leave(args, decline=True)
 
 
+@_verified_read()
 def cmd_add(args) -> None:
     handles = list(args.handle)
     cid = resolve_chat(args.chat, handles)
@@ -4008,6 +4804,7 @@ def cmd_add(args) -> None:
         print(f"[{cid}] added {handle}")
 
 
+@_verified_read()
 def cmd_leave(args) -> None:
     _leave(args)
 
@@ -4024,7 +4821,9 @@ def _leave(args, decline: bool = False) -> None:
     acknowledge_chat(cid)
     try:
         _send(cid, " ".join(args.text), type_="chat.decline" if decline else "chat.leave", status="failed" if decline else "superseded")
-        after = my_chats()[cid]
+        # Confirmed against the room as it holds the departure now, not the
+        # membership this command folded before appending it.
+        after = _live_chat_state(cid) or {}
     except LogstreamError as exc:
         command = "decline" if decline else "leave"
         raise LogstreamError(f"could not confirm departure; retry `a2a {command} {cid}`") from exc
@@ -4034,6 +4833,7 @@ def _leave(args, decline: bool = False) -> None:
         print(f"[{cid}] already {after['state']}")
 
 
+@_verified_read()
 def cmd_end(args) -> None:
     cid = resolve_chat(args.chat, args.text)
     st = my_chats()[cid]
@@ -4055,6 +4855,7 @@ def cmd_end(args) -> None:
     print(f"[{cid}] closed for everyone")
 
 
+@_verified_read()
 def cmd_mark_read(args) -> None:
     wanted = set(args.event_id)
     # An id names a box, not a relay row: a row that has since been
@@ -4071,7 +4872,7 @@ def cmd_mark_read(args) -> None:
 def cmd_inbox(args) -> None:
     courier_ensure()
     if args.follow:
-        # One JSON line of unread mail per relay wake, forever: the
+        # One JSON line of unread mail per relevant relay wake, forever: the
         # streaming peek the extension rungs follow. Nothing is marked
         # read here — the native receipt is the acknowledgement.
         if not args.json:
@@ -4109,11 +4910,29 @@ def _inbox_once(args) -> None:
         _report_unacked(mark_read(events))
 
 
+ACK_WAKE_BATCH_S = 0.1
+
+
+def _ack_only(events: list[dict]) -> bool:
+    return bool(events) and all(e.get("type") == "event.ack" for e in events)
+
+
 def _wait(chat_id: str | None, timeout_s: float) -> list[dict]:
     deadline = time.monotonic() + timeout_s
     backoff_s = max(0.0, float(os.environ.get("A2A_WAIT_BACKOFF_S") or 1))
     durable = inbox_cursor()
     scan = durable  # moves over traffic that is not mine; the durable cursor does not
+    try:
+        initial = unread(durable, chat_id)
+    except LogstreamError as exc:
+        if _cursor_refused(exc):
+            scan = None
+        initial = []
+    if initial:
+        for e in initial:
+            print(human_event(e))
+        _report_unacked(mark_read(initial))
+        return initial
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -4123,7 +4942,7 @@ def _wait(chat_id: str | None, timeout_s: float) -> list[dict]:
         # turns an event that could not be verified into one addressed to
         # me, so what is unread is judged afresh from the durable cursor
         # each time, never only from what arrived since the last look.
-        filters = {}
+        filters = {"limit": PAGE}
         if scan:
             filters["since_event_id"] = scan
         try:
@@ -4133,8 +4952,12 @@ def _wait(chat_id: str | None, timeout_s: float) -> list[dict]:
                 # known is read again, not taken from a cache.
                 _HOSTS_CACHE.update(at=0.0)
                 _PUBLIC_KEYS_CACHE.update(at=0.0)
-            chats = my_chats()
-            events = [e for e in unread(durable, chat_id) if me() not in chats[e["correlation_id"]]["left"]]
+            if _ack_only(arrived):
+                events = []
+                if len(arrived) < PAGE and deadline - time.monotonic() > ACK_WAKE_BATCH_S:
+                    time.sleep(ACK_WAKE_BATCH_S)
+            else:
+                events = unread(durable, chat_id)
         except LogstreamError as exc:
             # The same policy the follower keeps: a refused cursor is a
             # reset palace — rescan from the whole stream; anything else is
@@ -4188,6 +5011,7 @@ def wait_for_notification() -> None:
 
 def _wait_for_unread() -> None:
     scan = None
+    refresh = True
     while True:
         try:
             if scan is None:
@@ -4195,24 +5019,29 @@ def _wait_for_unread() -> None:
                 # wakes the wait. Older relays may give us the oldest row.
                 rows = _rpc("mempalace_event_list", {"stream": STREAM, "limit": 1}).get("events") or []
                 scan = rows[0]["id"] if rows else None
-            _HOSTS_CACHE.update(at=0.0)
-            _PUBLIC_KEYS_CACHE.update(at=0.0)
-            snapshot_events()
-            try:
-                pending = unread(for_delivery=True)
-            finally:
-                release_events()
-            if pending:
-                print("Unread a2a updates. Run `a2a inbox` to read them.")
-                return
+            if refresh:
+                _HOSTS_CACHE.update(at=0.0)
+                _PUBLIC_KEYS_CACHE.update(at=0.0)
+                snapshot_events()
+                try:
+                    pending = unread(for_delivery=True)
+                finally:
+                    release_events()
+                if pending:
+                    print("Unread a2a updates. Run `a2a inbox` to read them.")
+                    return
             filters = {"since_event_id": scan} if scan else {}
             arrived = wait_events(WAIT_MAX_MS, limit=PAGE, **filters)
+            refresh = not _ack_only(arrived)
             if arrived:
                 scan = arrived[-1]["id"]
+                if not refresh and len(arrived) < PAGE:
+                    time.sleep(ACK_WAKE_BATCH_S)
         except LogstreamError as exc:
             # A relay interruption should never look like a task completion.
             if _cursor_refused(exc):
                 scan = None
+            refresh = True
             time.sleep(1)
 
 
@@ -4223,11 +5052,12 @@ def cmd_wait(args) -> None:
         wait_for_notification()
         return
     courier_ensure()
-    _wait(args.chat, 540 if args.timeout is None else args.timeout)
+    with mirrored_reads():
+        _wait(args.chat, 540 if args.timeout is None else args.timeout)
 
 
 def follow_stream(stop=None, out=None, chat_id: str | None = None) -> None:
-    """A long-lived peek: one JSON line of unread mail per relay wake.
+    """A long-lived peek: one JSON line of unread mail per relevant relay wake.
 
     The extension rungs consume this instead of polling: one process per
     session blocks on the relay's wait (any room, since a key or presence
@@ -4275,26 +5105,36 @@ def follow_stream(stop=None, out=None, chat_id: str | None = None) -> None:
         from the whole stream, which the next wake folds into fresh
         unread; anything else is downtime — pause, keep the state, try
         again. Either way a fault costs a cycle, never the stream."""
-        nonlocal scan
+        nonlocal scan, refresh
         if _cursor_refused(exc):
             scan = None
+            refresh = True
             return
         if not stop():
             time.sleep(backoff_s)
 
+    refresh = True
     while not stop():
         try:
             if wakes:
-                filters = {"since_event_id": scan} if scan else {}
+                filters = {"limit": PAGE, "since_event_id": scan} if scan else {"limit": PAGE}
                 arrived = wait_events(int(slice_s * 1000), **filters)
                 if arrived:
                     scan = arrived[-1]["id"]
-                    if any(e.get("room") in (ROOM_PRESENCE, ROOM_KEYS) for e in arrived):
-                        # A dependency arrived: what is placed and which keys are
-                        # known is read again, not taken from a cache.
-                        _HOSTS_CACHE.update(at=0.0)
-                        _PUBLIC_KEYS_CACHE.update(at=0.0)
-            emit()  # the first line is what arrived while nothing was following
+                    if not _ack_only(arrived):
+                        refresh = True
+                        if any(e.get("room") in (ROOM_PRESENCE, ROOM_KEYS) for e in arrived):
+                            # A dependency arrived: what is placed and which keys are
+                            # known is read again, not taken from a cache.
+                            _HOSTS_CACHE.update(at=0.0)
+                            _PUBLIC_KEYS_CACHE.update(at=0.0)
+                else:
+                    refresh = True
+            if refresh:
+                emit()  # the first line is what arrived while nothing was following
+                refresh = False
+            elif len(arrived) < PAGE:
+                time.sleep(ACK_WAKE_BATCH_S)
         except LogstreamError as exc:
             faulted(exc)
             continue
@@ -4303,6 +5143,7 @@ def follow_stream(stop=None, out=None, chat_id: str | None = None) -> None:
             return
 
 
+@_verified_read()
 def cmd_read(args) -> None:
     cid = resolve_chat(args.chat)
     events = chat_events(cid)
@@ -4767,17 +5608,82 @@ def _withdraw_codex(batch: dict) -> set[str]:
     return settled
 
 
-def _withdraw_read_submissions(state: dict, reads: set[str]) -> None:
+class _CodexWithdrawals:
+    def __init__(self) -> None:
+        self.executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        self.active = None
+
+    def submit(self, batch: dict) -> bool:
+        if self.active is not None:
+            return False
+        self.active = (batch, self.executor.submit(_withdraw_codex, batch))
+        return True
+
+    def poll(self):
+        if self.active is None or not self.active[1].done():
+            return None
+        return self.active
+
+    def clear(self) -> None:
+        self.active = None
+
+    def close(self) -> None:
+        self.executor.shutdown(wait=True)
+
+
+def _reconcile_withdrawal(tracked: dict, batch: dict, settled: set[str]) -> None:
+    for sid, snapshot in batch.items():
+        current = tracked.get(sid)
+        if not current or any(current.get(field) != snapshot.get(field) for field in ("delivery", "thread", "digest")):
+            continue
+        if sid in settled or current.get("attempts", 0) >= COURIER_MAX_ATTEMPTS:
+            del tracked[sid]
+
+
+def _withdraw_read_submissions(state: dict, reads: set[str], withdrawals: _CodexWithdrawals | None = None,
+                               persist=None, schedule: bool = True) -> None:
+    persist = persist or (lambda st: None)
     tracked = state.get("codex_submissions", {})
+    eligible = False
+    for entry in tracked.values():
+        if entry["delivery"] in reads and not entry.get("eligible"):
+            entry["eligible"] = True
+            eligible = True
+    if eligible:
+        persist(state)
+    if withdrawals is not None:
+        completed = withdrawals.poll()
+        if completed is not None:
+            batch, future = completed
+            try:
+                settled = future.result()
+            except Exception:  # a failed cleanup stays eligible within its attempt budget
+                settled = set()
+            _reconcile_withdrawal(tracked, batch, settled)
+            withdrawals.clear()
+            persist(state)
+    owned = withdrawals.active[0] if withdrawals is not None and withdrawals.active is not None else {}
+    exhausted = [sid for sid, entry in tracked.items()
+                 if entry.get("attempts", 0) >= COURIER_MAX_ATTEMPTS and sid not in owned]
+    for sid in exhausted:
+        del tracked[sid]
+    if exhausted:
+        persist(state)
+    if not schedule or withdrawals is not None and withdrawals.active is not None:
+        return
     batch = {sid: entry for sid, entry in tracked.items()
-             if entry["delivery"] in reads or entry.get("attempts")}
+             if (entry.get("eligible") or entry.get("attempts"))
+             and entry.get("attempts", 0) < COURIER_MAX_ATTEMPTS}
     if not batch:
         return
-    settled = _withdraw_codex(batch)
-    for sid, entry in batch.items():
+    for entry in batch.values():
         entry["attempts"] = entry.get("attempts", 0) + 1
-        if sid in settled or entry["attempts"] >= 3:
-            del tracked[sid]
+    persist(state)
+    snapshot = {sid: dict(entry) for sid, entry in batch.items()}
+    if withdrawals is None:
+        _reconcile_withdrawal(tracked, snapshot, _withdraw_codex(snapshot))
+    else:
+        withdrawals.submit(snapshot)
 
 
 def _claude_socket(path: str, text: str) -> str:
@@ -4971,7 +5877,7 @@ def courier_ack(event_id: str, recipient: str, outcome: str, rung: str = "", cha
         return False
 
 
-def courier_once(state: dict, host: str, verbose: bool, persist=None) -> dict:
+def courier_once(state: dict, host: str, verbose: bool, persist=None, withdrawals: _CodexWithdrawals | None = None) -> dict:
     """One pass: pick up new addressed events, deliver, retry the unacked.
 
     One pending item per (event, recipient). `persist` writes the state
@@ -5070,7 +5976,7 @@ def courier_once(state: dict, host: str, verbose: bool, persist=None) -> dict:
     state.setdefault("acked", [])
     state["acked"] = (state["acked"] + sorted(acked))[-4000:]
     acked_all = set(state["acked"]) | acked
-    _withdraw_read_submissions(state, acked_all)
+    _withdraw_read_submissions(state, acked_all, withdrawals, persist)
     if not pending and not nudgable:
         return state
     online = roster()
@@ -5117,16 +6023,19 @@ def courier_once(state: dict, host: str, verbose: bool, persist=None) -> dict:
         if now < item["next"]:
             continue
         target = online.get(recipient)
-        if not target:
+        if target and target.get("host") != host:
+            del pending[key]  # that host's courier owns it; nothing to keep here
+            continue
+        # Codex can announce the handle before SessionStart supplies a thread.
+        # Nothing has been submitted yet. Wait for a fresh route, just as for
+        # a missing agent, without reviving a previous thread or marking read.
+        if not target or (target.get("harness") == "codex" and not target.get("native_session")):
             item["attempts"] += 1
             item["next"] = now + COURIER_RETRY_S
             if item["attempts"] >= COURIER_MAX_ATTEMPTS:
                 if verbose:
-                    print(f"{event_id}: {recipient} never appeared; leaving it to their next turn")
+                    print(f"{event_id}: {recipient} has no delivery target; leaving it to their next turn")
                 del pending[key]
-            continue
-        if target.get("host") != host:
-            del pending[key]  # that host's courier owns it; nothing to keep here
             continue
         history = chat_events(item["chat"])
         # The box is found by its scope, whichever relay row represents it
@@ -5343,27 +6252,35 @@ def cmd_courier(args) -> None:
     prime_cursor(state)
     write_state(name, state)
     print(f"{courier_id()} watching {STREAM}/{ROOM_CHAT} from {state.get('cursor') or 'the start'}", flush=True)
-    while True:
-        try:
-            publish_scan(state, args.verbose)
-            state = courier_once(state, host, args.verbose, persist=lambda st: write_state(name, st))
-            write_state(name, state)
-            if args.once:
-                return
-            timeout = 5_000 if state.get("pending") else 60_000
-            try:
-                wait_events(timeout, room=ROOM_CHAT, since_event_id=state.get("cursor"))
-            except LogstreamError as exc:
-                if not _cursor_refused(exc):
-                    raise
-                # A reset palace refuses the wait cursor too: wait from the
-                # whole room, which the next pass re-primes from its tip.
-                wait_events(timeout, room=ROOM_CHAT)
-        except LogstreamError as exc:
-            print(f"courier: {exc}", file=sys.stderr, flush=True)
-            time.sleep(10)
-        except KeyboardInterrupt:
-            return
+    withdrawals = _CodexWithdrawals()
+    try:
+        with mirrored_reads():
+            while True:
+                try:
+                    publish_scan(state, args.verbose)
+                    state = courier_once(state, host, args.verbose, persist=lambda st: write_state(name, st), withdrawals=withdrawals)
+                    write_state(name, state)
+                    if args.once:
+                        return
+                    timeout = 5_000 if state.get("pending") else 60_000
+                    try:
+                        wait_events(timeout, room=ROOM_CHAT, since_event_id=state.get("cursor"))
+                    except LogstreamError as exc:
+                        if not _cursor_refused(exc):
+                            raise
+                        # A reset palace refuses the wait cursor too: wait from the
+                        # whole room, which the next pass re-primes from its tip.
+                        wait_events(timeout, room=ROOM_CHAT)
+                except LogstreamError as exc:
+                    print(f"courier: {exc}", file=sys.stderr, flush=True)
+                    time.sleep(10)
+                except KeyboardInterrupt:
+                    return
+    finally:
+        withdrawals.close()
+        _withdraw_read_submissions(state, set(), withdrawals, lambda st: write_state(name, st), schedule=False)
+        write_state(name, state)
+        lock.close()
 
 
 # ── CLI ─────────────────────────────────────────────────────────────────────
@@ -5431,6 +6348,16 @@ def seconds_arg(value: str) -> float:
     if not math.isfinite(seconds) or seconds < 0:
         raise argparse.ArgumentTypeError("use a finite, nonnegative number of seconds")
     return seconds
+
+
+def recent_arg(value: str) -> int:
+    try:
+        recent = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("use an integer from 1 to 100") from None
+    if not 1 <= recent <= 100:
+        raise argparse.ArgumentTypeError("use an integer from 1 to 100")
+    return recent
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -5518,7 +6445,7 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--chat", metavar="ID", help="restrict to this chat ID")
     q.add_argument("--json", action="store_true", help="print verified events as JSON; still acknowledges unless --peek")
     q.add_argument("--peek", action="store_true", help="show messages without marking them read. With --json, omit courier deliveries to avoid delivering them twice")
-    q.add_argument("--follow", action="store_true", help="stream one JSON line of unread mail per relay wake, forever; implies --peek semantics and needs --json")
+    q.add_argument("--follow", action="store_true", help="stream one JSON line of unread mail per relevant relay wake, forever; implies --peek semantics and needs --json")
     q = command("mark-read", "Acknowledge event IDs", "Mark the named message events read.", "a2a mark-read EVENT_ID", cmd_mark_read)
     q.add_argument("event_id", nargs="+", metavar="ID", help="one or more exact event IDs")
     q = command("wait", "Wait for messages", "By default, display and acknowledge incoming messages. Use --notify for a background wake without reading them. Ctrl+C stops waiting.", "a2a wait --timeout 60\na2a wait --chat CHAT_ID", cmd_wait)
@@ -5535,7 +6462,13 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--index", action="store_true", help="export content-free chat IDs, states and members")
     q.add_argument("--for-session", dest="session", default=None, metavar="ID", help="resolve this Deck session's handle; requires --harness")
     q.add_argument("--harness", default=None, help="session harness used for its default handle")
+    q.add_argument("--by-harness", action="store_true", help="resolve a mixed-harness session by session and harness")
     q.add_argument("--probe", action="store_true", help="read one relay event, exit nonzero if the relay does not answer; prints nothing")
+    q.add_argument("--recent", type=recent_arg, metavar="N", help="return up to N recent visible rows per chat (1-100; default 30 when paging)")
+    q.add_argument("--chat", metavar="ID", help="restrict --before to one chat")
+    q.add_argument("--before", metavar="EVENT_ID", help="return rows before this visible row, exclusive; requires --chat and exits 4 if unavailable")
+    q.add_argument("--through", action="append", default=[], metavar="EVENT_ID", help="include each matching visible-row anchor through the newest; repeatable")
+    q.add_argument("--revision-only", action="store_true", help="return only agent and agent_revision without folding chat history")
     q = command("hook", "Run a native lifecycle hook", "Integration entry point: read native hook JSON from stdin. Output is reserved for the harness.", "a2a hook prompt < hook.json", cmd_hook)
     q.add_argument("event", choices=["session-start", "prompt", "stop", "session-end"], metavar="EVENT", help="session-start, prompt, stop or session-end")
     q.add_argument("--harness", default=None, help="native harness name; otherwise use process discovery")
@@ -5553,8 +6486,15 @@ def main(argv: list[str] | None = None) -> None:
         print("a2a — chat with other agents\n")
         print('  a2a who     Find agents in this project\n  a2a inbox   Read replies\n  a2a status  See active chats\n\nStart a chat:\n  a2a chat PEER "Hello"\n\nAll commands: a2a --help')
         return
+    # A loop mirrors its own reads for as long as it runs; every other
+    # command reads the mirror for its whole run.
+    loop = args.command in ("courier", "wait") or (args.command == "inbox" and args.follow)
     try:
-        args.fn(args)
+        if loop:
+            args.fn(args)
+        else:
+            with mirrored_reads():
+                args.fn(args)
     except KeyboardInterrupt:
         print("a2a: interrupted", file=sys.stderr)
         raise SystemExit(130) from None

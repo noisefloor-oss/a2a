@@ -254,6 +254,10 @@ class FakeLogstream:
     def __init__(self, refuses_order: bool = False, ignores_order: bool = False):
         self.events: list[dict] = []
         self.n = 0
+        # A relay never names two rows alike, and a test that swaps relays
+        # under one state directory must meet a mirror whose tip the new
+        # relay refuses, never an id it happens to hold.
+        self.realm = os.urandom(3).hex()
         self.refuses_order = refuses_order
         self.ignores_order = ignores_order
         self.listings: list[dict] = []
@@ -277,7 +281,7 @@ class FakeLogstream:
     def _append(self, args: dict) -> dict:
         self.n += 1
         event = {
-            "id": f"evt_{self.n:06d}", "seq": self.n, "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "id": f"evt_{self.realm}{self.n:06d}", "seq": self.n, "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "type": args["type"], "stream": args["stream"], "room": args["room"],
             "from_agent": args["from_agent"], "to_agent": args.get("to_agent"),
             "correlation_id": args.get("correlation_id"), "status": args.get("status"),
@@ -292,17 +296,21 @@ class FakeLogstream:
             raise a2a.LogstreamError("{'code': -32602, 'message': \"Unknown parameter 'order' for tool mempalace_event_list\"}", code=-32602)
         out = []
         after = args.get("since_event_id")
+        ids = [e["id"] for e in self.events]
         # As the real relay does: a cursor it does not know is refused, not
         # silently treated as the beginning. A swapped or reset palace makes
         # every client-side cache rebuild rather than merge across worlds.
-        if after is not None and after not in [e["id"] for e in self.events]:
+        if after is not None and after not in ids:
             raise a2a.LogstreamError(f"since_event_id {after!r} not found")
         # seq is the relay's own append order: the row's position here, as a
         # rowid would be, whatever seq a test gave the event when it wrote it.
-        for position, e in enumerate(self.events, 1):
-            e = dict(e, seq=position)
-            if after and e["id"] <= after:
+        # A cursor is resolved by that row as well, never by the id's letters:
+        # what lists after it is what the relay appended after it.
+        after_row = ids.index(after) if after is not None else -1
+        for row, stored in enumerate(self.events):
+            if row <= after_row:
                 continue
+            e = dict(stored, seq=row + 1)
             if args.get("stream") and e["stream"] != args["stream"]:
                 continue
             if args.get("room") and e["room"] != args["room"]:
@@ -401,7 +409,7 @@ class EventsCache(unittest.TestCase):
         patch = mock.patch.object(a2a, "STATE_DIR", Path(self.tmp.name))
         patch.start()
         self.addCleanup(patch.stop)
-        a2a.snapshot_events()  # the disk cache serves one-shot reads only
+        a2a.snapshot_events()  # the mirror serves snapshot mode; the command-wide opt-in is tested below
         self.addCleanup(a2a.release_events)
 
     def relay(self, events):
@@ -448,6 +456,55 @@ class EventsCache(unittest.TestCase):
         self.assertEqual(calls2[2].get("since_event_id"), "n1")
         persisted = [e["id"] for e in json.loads(cache_file.read_text())["events"]]
         self.assertEqual(persisted, ["n1"])
+
+    def test_interrupted_mirror_sync_resumes_from_its_checkpoint(self):
+        events = [{"id": f"e{index}"} for index in range(1, 6)]
+        original = self.relay(events)[1]
+        calls = 0
+
+        def interrupted(filters):
+            nonlocal calls
+            calls += 1
+            if calls == 3:
+                raise a2a.LogstreamError("interrupted")
+            return original("mempalace_event_list", filters)["events"]
+
+        with mock.patch.object(a2a, "PAGE", 2), mock.patch.object(a2a, "_MIRROR_CHECKPOINT_PAGES", 2), \
+                mock.patch.object(a2a, "_list_page", side_effect=interrupted):
+            with self.assertRaisesRegex(a2a.LogstreamError, "interrupted"):
+                a2a._read_events({"room": "chat"})
+        cache = a2a._EventsCache({"room": "chat", "stream": a2a.STREAM, "limit": 2})
+        self.assertEqual([event["id"] for event in cache.read()], ["e1", "e2", "e3", "e4"])
+        calls, call = self.relay(events)
+        with mock.patch.object(a2a, "_rpc", side_effect=call):
+            self.assertEqual([event["id"] for event in a2a._read_events({"room": "chat"})], ["e1", "e2", "e3", "e4", "e5"])
+        self.assertEqual(len(calls), 1, "only the page after the checkpoint is fetched again")
+
+    def test_interrupted_reset_does_not_mix_palaces(self):
+        with mock.patch.object(a2a, "PAGE", 2), mock.patch.object(a2a, "_MIRROR_CHECKPOINT_PAGES", 2):
+            calls, call = self.relay([{"id": "old-1"}, {"id": "old-2"}])
+            with mock.patch.object(a2a, "_rpc", side_effect=call):
+                a2a._read_events({"room": "chat"})
+        fresh = [{"id": "new-1"}, {"id": "new-2"}, {"id": "new-3"}, {"id": "new-4"}]
+        original = self.relay(fresh)[1]
+        calls = 0
+
+        def interrupted(filters):
+            nonlocal calls
+            calls += 1
+            if calls == 4:
+                raise a2a.LogstreamError("interrupted")
+            return original("mempalace_event_list", filters)["events"]
+
+        with mock.patch.object(a2a, "PAGE", 2), mock.patch.object(a2a, "_MIRROR_CHECKPOINT_PAGES", 2), \
+                mock.patch.object(a2a, "_list_page", side_effect=interrupted):
+            with self.assertRaisesRegex(a2a.LogstreamError, "interrupted"):
+                a2a._read_events({"room": "chat"})
+        cache = a2a._EventsCache({"room": "chat", "stream": a2a.STREAM, "limit": 2})
+        self.assertEqual([event["id"] for event in cache.read()], ["new-1", "new-2", "new-3", "new-4"])
+        calls, call = self.relay(fresh)
+        with mock.patch.object(a2a, "_rpc", side_effect=call):
+            self.assertEqual([event["id"] for event in a2a._read_events({"room": "chat"})], ["new-1", "new-2", "new-3", "new-4"])
 
     def test_empty_reset_rebuilds_the_cache(self):
         calls, call = self.relay([{"id": "e1"}])
@@ -500,6 +557,97 @@ class EventsCache(unittest.TestCase):
         cache.path.write_text(json.dumps({"key": "[]", "events": [{"id": "e1"}]}))
         self.assertEqual(cache.read(), [])
 
+    def test_an_unraced_write_does_not_parse_the_mirror_again(self):
+        events = [{"id": "e1"}]
+        calls, call = self.relay(events)
+        with mock.patch.object(a2a, "_rpc", side_effect=call):
+            a2a._read_events({"room": "chat"})
+            events.append({"id": "e2"})
+            with mock.patch.object(a2a._EventsCache, "read_doc", autospec=True, side_effect=a2a._EventsCache.read_doc) as read:
+                out = a2a._read_events({"room": "chat"})
+        self.assertEqual([e["id"] for e in out], ["e1", "e2"])
+        self.assertEqual(read.call_count, 1, "one parse serves the read and a write that no other writer preceded")
+
+    def test_a_write_after_another_writer_lands_folds_in_its_events(self):
+        events = [{"id": "e1"}]
+        calls, call = self.relay(events)
+        with mock.patch.object(a2a, "_rpc", side_effect=call):
+            a2a._read_events({"room": "chat"})
+            cache_file = next(Path(self.tmp.name).glob("events-cache-*.json"))
+            events.append({"id": "e2"})
+            listing = a2a._paged_events
+
+            def landed(*args, **kwargs):
+                # Another process lands eX by rename while this one fetches its delta.
+                doc = json.loads(cache_file.read_text())
+                doc["events"].append({"id": "eX"})
+                other = cache_file.with_suffix(".other")
+                other.write_text(json.dumps(doc))
+                other.replace(cache_file)
+                return listing(*args, **kwargs)
+
+            with mock.patch.object(a2a, "_paged_events", side_effect=landed):
+                out = a2a._read_events({"room": "chat"})
+        self.assertEqual([e["id"] for e in out], ["e1", "e2"], "this reader reports what it listed")
+        self.assertEqual([e["id"] for e in json.loads(cache_file.read_text())["events"]], ["e1", "eX", "e2"],
+                         "the write that lands last keeps every event")
+
+    def test_a_command_reads_the_mirror_and_a_lone_listing_does_not_write_it(self):
+        events = [{"id": "e1"}]
+        calls, call = self.relay(events)
+        a2a.release_events()
+        with mock.patch.object(a2a, "_rpc", side_effect=call):
+            self.assertEqual([e["id"] for e in a2a._read_events({"room": "chat"})], ["e1"])
+        self.assertEqual(list(Path(self.tmp.name).glob("events-cache-*.json")), [], "a listing nobody repeats mirrors nothing")
+        with mock.patch.object(a2a, "_rpc", side_effect=call), a2a.mirrored_reads():
+            a2a._read_events({"room": "chat"})
+            events.append({"id": "e2"})
+            out = a2a._read_events({"room": "chat"})
+        self.assertEqual([e["id"] for e in out], ["e1", "e2"])
+        self.assertEqual(calls[-1].get("since_event_id"), "e1", "a command's second listing is one delta page")
+        self.assertIsNone(a2a._EVENTS_SNAPSHOT)
+
+    def test_a_retention_bounded_mirror_fills_from_its_retention_window(self):
+        fresh = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        calls, call = self.relay([{"id": "e1", "created_at": "2026-01-01T00:00:00Z"}, {"id": "e2", "created_at": fresh}])
+        with mock.patch.object(a2a, "_rpc", side_effect=call):
+            a2a._read_events({"room": a2a.ROOM_PRESENCE})
+            out = a2a._read_events({"room": a2a.ROOM_PRESENCE})
+        self.assertIn("since_created_at", calls[0], "a cold presence read asks for the window alone")
+        asked = a2a.calendar.timegm(time.strptime(calls[0]["since_created_at"], "%Y-%m-%dT%H:%M:%SZ"))
+        self.assertAlmostEqual(asked, time.time() - 2 * a2a.PRESENCE_TTL_S, delta=5)
+        self.assertEqual(calls[1].get("since_event_id"), "e2", "the next read continues from the mirror")
+        self.assertEqual([e["id"] for e in out], ["e2"], "the window is all the mirror keeps")
+
+    def test_a_relay_that_refuses_the_window_filter_is_asked_once_per_process(self):
+        calls = []
+
+        def call(tool, args, timeout=30.0):
+            calls.append(dict(args))
+            if "since_created_at" in args:
+                raise a2a.LogstreamError("Unknown parameter 'since_created_at' for tool mempalace_event_list", code=-32602)
+            return {"events": [{"id": "e1", "seq": 1}]}
+
+        with mock.patch.object(a2a, "_rpc", side_effect=call), mock.patch.object(a2a, "_WINDOW_REFUSED", False, create=True):
+            self.assertEqual([e["id"] for e in a2a._read_events({"room": a2a.ROOM_PRESENCE})], ["e1"])
+            self.assertEqual([e["id"] for e in a2a._read_events({"room": a2a.ROOM_PRESENCE})], ["e1"])
+        self.assertIn("since_created_at", calls[0])
+        self.assertNotIn("since_created_at", calls[1], "the refusal is honored at once")
+        self.assertEqual(calls[2].get("since_event_id"), "e1")
+        self.assertNotIn("since_created_at", calls[2], "and never asked again in this process")
+
+    def test_a_relay_that_rejects_the_window_value_is_a_fault_not_a_refusal(self):
+        def call(tool, args, timeout=30.0):
+            raise a2a.LogstreamError("Invalid value for since_created_at", code=-32602)
+
+        remembered = []
+        with mock.patch.object(a2a, "_rpc", side_effect=call), mock.patch.object(a2a, "_WINDOW_REFUSED", False, create=True), self.assertRaises(a2a.LogstreamError):
+            try:
+                a2a._read_events({"room": a2a.ROOM_PRESENCE})
+            finally:
+                remembered.append(a2a._WINDOW_REFUSED)
+        self.assertEqual(remembered, [False], "a bad value is not remembered as an unknown filter")
+
 
 class A2ACase(unittest.TestCase):
     """The harness every a2a test runs in: an in-memory relay, a private
@@ -514,6 +662,7 @@ class A2ACase(unittest.TestCase):
             self.skipTest("PyNaCl is not installed for this interpreter; every chat body is sealed, so nothing here can run")
         a2a.harness_process.cache_clear()
         a2a._FIRST_SEEN_UNVERIFIED = None
+        a2a._NAMED_HANDLE["session"] = None
         self.ls = FakeLogstream()
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -615,6 +764,13 @@ class A2ACase(unittest.TestCase):
     def remembered_hosts(self) -> dict:
         with self.as_agent("observer"):
             return a2a.last_known_hosts(max_age_s=0)
+
+    def forget_mirrors(self) -> None:
+        """The relay now answers a listing differently than when this host
+        mirrored it: events hidden, rows reordered. Drop the mirrors, which
+        hold its earlier answers, as a reset palace would have."""
+        for path in Path(a2a.STATE_DIR).glob("events-cache-*"):
+            path.unlink()
 
     def raw_append(self, *args, **kwargs):
         """A raw plaintext chat event written straight to the relay and
@@ -765,6 +921,71 @@ class FollowStreamTest(A2ACase):
         self.assertEqual(len(lines), 3, "a failed listing costs a cycle, not the stream")
         self.assertEqual([e["body"] for e in lines[0]], ["steady"])
 
+    def test_acknowledgement_only_wake_skips_the_unread_fold(self):
+        acknowledgement = {"id": "evt_ack_only", "type": "event.ack", "room": a2a.ROOM_CHAT}
+        with mock.patch.object(a2a, "unread", wraps=a2a.unread) as reads:
+            lines = self.follow([[acknowledgement], [], []])
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(reads.call_count, 2)
+
+    def test_follow_retries_unread_after_ack_only_traffic(self):
+        self.online("alice", "bob", "carol")
+        self.run_cli("alice", "chat", "carol", "unrelated")
+        other = next(e for e in self.ls.events if e["type"] == "chat.invite")
+        wakes = []
+        real_unread = a2a.unread
+
+        def arrive(*_args, **_kwargs):
+            if not wakes:
+                self.run_cli("alice", "chat", "bob", "mail to deliver")
+            else:
+                with self.as_agent("carol"):
+                    a2a.ack(other)
+            event = self.ls.events[-1]
+            wakes.append(event)
+            return [event]
+
+        def read(*args, **kwargs):
+            if len(wakes) == 1:
+                raise a2a.LogstreamError("one temporary listing outage")
+            return real_unread(*args, **kwargs)
+
+        out = io.StringIO()
+        with self.as_agent("bob"), \
+                mock.patch.dict(os.environ, {"A2A_FOLLOW_BACKOFF_S": "0", "A2A_FOLLOW_MAX_WAKES": "0"}), \
+                mock.patch.object(a2a, "unread", side_effect=read), \
+                mock.patch.object(a2a, "wait_events", side_effect=arrive):
+            a2a.follow_stream(stop=lambda: len(wakes) >= 4, out=out)
+        lines = [json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertTrue(any(row["body"] == "mail to deliver" for line in lines for row in line))
+
+    def test_follow_uses_full_page_limit_for_ack_bursts(self):
+        self.online("alice", "bob", "carol")
+        self.run_cli("alice", "chat", "carol", "seed")
+        other = next(e for e in self.ls.events if e["type"] == "chat.invite")
+        with self.as_agent("carol"):
+            for _ in range(600):
+                a2a.ack(other)
+        calls = []
+
+        def arrive(_timeout_ms, **filters):
+            calls.append(filters)
+            if len(calls) == 1:
+                self.run_cli("alice", "chat", "bob", "after the initial scan")
+            else:
+                with self.as_agent("carol"):
+                    a2a.ack(other)
+            return [self.ls.events[-1]]
+
+        out = io.StringIO()
+        with self.as_agent("bob"), \
+                mock.patch.dict(os.environ, {"A2A_FOLLOW_BACKOFF_S": "0", "A2A_FOLLOW_MAX_WAKES": "0"}), \
+                mock.patch.object(a2a, "wait_events", side_effect=arrive):
+            a2a.follow_stream(stop=lambda: len(calls) >= 2, out=out)
+        self.assertEqual(calls[0]["limit"], a2a.PAGE)
+        lines = [json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertTrue(any(row["body"] == "after the initial scan" for line in lines for row in line))
+
     def test_parity_with_peek_json(self):
         self.run_cli("alice", "chat", "bob", "parity check")
         lines = self.follow([[{"id": "x", "room": a2a.ROOM_CHAT}], [], []])
@@ -807,6 +1028,16 @@ class PresenceStateTest(A2ACase):
         a2a._PRESENCE_STATE_MEMO.update(derived=None, at=0.0)  # a fresh process
         incremental = a2a._presence_state_refresh()
         self.assertEqual(incremental, self.whole_derived())
+
+    def test_refresh_verifies_each_signature_once(self):
+        for index in range(20):
+            self.presence(f"agent-{index}", kind="agent.online")
+        reference = self.whole_derived()
+        self.reset_state()
+        with mock.patch.object(a2a, "signature_holds", wraps=a2a.signature_holds) as verify:
+            derived = a2a._presence_state_refresh()
+        self.assertEqual(verify.call_count, 20, "the retained-row fold judges each signature once, not once per pass")
+        self.assertEqual(derived, reference)
 
     def test_reverse_replay_keeps_the_earliest_vouch(self):
         self.other_host("hostB")
@@ -2095,6 +2326,106 @@ class A2ATest(A2ACase):
             with self.assertRaisesRegex(SystemExit, "omit --chat and --timeout"):
                 self.run_cli("bob", "wait", "--notify", *args)
 
+    def test_acknowledgement_only_traffic_does_not_refold_unread(self):
+        self.online("alice", "bob")
+        acknowledgement = {"id": "evt_ack_only", "type": "event.ack", "room": a2a.ROOM_CHAT}
+        arrivals = []
+
+        def arrive(timeout_ms, **filters):
+            arrivals.append(filters)
+            if len(arrivals) == 1:
+                return [acknowledgement]
+            self.run_cli("alice", "chat", "bob", "after the receipts")
+            return [self.ls.events[-1]]
+
+        with mock.patch.object(a2a, "wait_events", side_effect=arrive), \
+                mock.patch.object(a2a, "unread", wraps=a2a.unread) as reads:
+            self.assertIn("a2a inbox", self.run_cli("bob", "wait", "--notify"))
+        self.assertEqual(reads.call_count, 2)
+
+        self.run_cli("bob", "inbox")
+        arrivals.clear()
+        with self.as_agent("bob"), mock.patch.object(a2a, "wait_events", side_effect=arrive), \
+                mock.patch.object(a2a, "unread", wraps=a2a.unread) as reads:
+            events = a2a._wait(None, 5)
+        self.assertEqual(reads.call_count, 2)
+        self.assertEqual([a2a.open_body(event)[0] for event in events], ["after the receipts"])
+
+    def test_wait_returns_existing_unread_before_ack_burst(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "seed")
+        seed = next(e for e in self.ls.events if e["type"] == "chat.invite")
+        cid = seed["correlation_id"]
+        self.run_cli("bob", "inbox")
+        with self.as_agent("bob"):
+            for _ in range(600):
+                a2a.ack(seed)
+        self.run_cli("alice", "reply", cid, "ready before wait")
+        output = self.run_cli("bob", "wait", "--chat", cid, "--timeout", "1")
+        self.assertIn("ready before wait", output)
+        with self.as_agent("bob"):
+            self.assertEqual(a2a.unread(), [])
+
+    def test_wait_drains_full_ack_pages_before_new_invite(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "seed")
+        seed = next(e for e in self.ls.events if e["type"] == "chat.invite")
+        cid = seed["correlation_id"]
+        self.run_cli("bob", "inbox")
+        with self.as_agent("bob"):
+            for _ in range(600):
+                a2a.ack(seed)
+        calls = []
+        real_wait = a2a.wait_events
+
+        def arrive(timeout_ms, **filters):
+            calls.append(filters)
+            if len(calls) == 1:
+                self.run_cli("alice", "reply", cid, "after the initial scan")
+            return real_wait(timeout_ms, **filters)
+
+        with mock.patch.object(a2a, "wait_events", side_effect=arrive):
+            output = self.run_cli("bob", "wait", "--chat", cid, "--timeout", "1")
+        self.assertIn("after the initial scan", output)
+        self.assertEqual(calls[0]["limit"], a2a.PAGE)
+        with self.as_agent("bob"):
+            self.assertEqual(a2a.unread(), [])
+
+    def test_ack_batch_sleep_yields_to_wait_deadline(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "seed")
+        seed = next(e for e in self.ls.events if e["type"] == "chat.invite")
+        cid = seed["correlation_id"]
+        self.run_cli("bob", "inbox")
+        now = [0.0]
+        calls = []
+
+        def clock():
+            return now[0]
+
+        def sleeping(seconds):
+            now[0] += seconds
+
+        def arrive(_timeout_ms, **_filters):
+            calls.append(len(calls))
+            if len(calls) == 1:
+                now[0] = 0.925
+                with self.as_agent("bob"):
+                    a2a.ack(seed)
+                    return [self.ls.events[-1]]
+            now[0] = 0.950
+            self.run_cli("alice", "reply", cid, "just before the deadline")
+            return [self.ls.events[-1]]
+
+        with mock.patch.object(a2a.time, "monotonic", side_effect=clock), \
+                mock.patch.object(a2a.time, "sleep", side_effect=sleeping), \
+                mock.patch.object(a2a, "wait_events", side_effect=arrive):
+            output = self.run_cli("bob", "wait", "--chat", cid, "--timeout", "1")
+        self.assertIn("just before the deadline", output)
+        self.assertEqual(len(calls), 2)
+        with self.as_agent("bob"):
+            self.assertEqual(a2a.unread(), [])
+
     def test_wait_does_not_spin_on_traffic_that_is_not_mine(self):
         self.online("alice", "bob", "carol", "dave")
         self.run_cli("carol", "chat", "dave", "not for alice")
@@ -2119,7 +2450,6 @@ class A2ATest(A2ACase):
         rescans from the whole stream, downtime pauses within the
         deadline, and neither fails the command."""
         self.online("alice", "bob")
-        self.run_cli("alice", "chat", "bob", "through the outage")
         refused = a2a.LogstreamError("mempalace_event_wait: since_event_id 'evt_dead' not found")
         down = a2a.LogstreamError("connection refused")
         real_wait = a2a.wait_events
@@ -2128,6 +2458,7 @@ class A2ATest(A2ACase):
         def flaky_wait(timeout_ms, **filters):
             if faults:
                 raise faults.pop(0)
+            self.run_cli("alice", "chat", "bob", "through the outage")
             return real_wait(timeout_ms, **filters)
 
         with mock.patch.dict(os.environ, {"A2A_WAIT_BACKOFF_S": "0"}), mock.patch.object(a2a, "wait_events", side_effect=flaky_wait), self.as_agent("bob"):
@@ -2140,13 +2471,12 @@ class A2ATest(A2ACase):
         on newer traffic: the scan commits once the read it woke for has
         succeeded, so the retry sees the same wake again."""
         self.online("alice", "bob")
-        self.run_cli("alice", "chat", "bob", "through the outage")
         down = a2a.LogstreamError("connection refused")
         real_unread = a2a.unread
         faults = [down]
 
         def flaky_unread(*args, **kwargs):
-            if faults:
+            if waits and faults:
                 raise faults.pop(0)
             return real_unread(*args, **kwargs)
 
@@ -2154,6 +2484,8 @@ class A2ATest(A2ACase):
         real_wait = a2a.wait_events
 
         def recording_wait(timeout_ms, **filters):
+            if not waits:
+                self.run_cli("alice", "chat", "bob", "through the outage")
             waits.append(filters.get("since_event_id"))
             return real_wait(timeout_ms, **filters)
 
@@ -2502,6 +2834,44 @@ class A2ATest(A2ACase):
                 self.assertEqual(a2a.all_chats()[cid]["routes"][messages[0]["id"]], ["bob"])
                 self.assertIn("already appended", self.run_cli("alice", "read", cid))
 
+    def test_chat_wait_sees_the_reply_that_arrives_after_the_send(self):
+        self.online("alice", "bob")
+        answered = []
+        waiting = a2a.wait_events
+
+        def arriving(timeout_ms, **filters):
+            if not answered:  # the reply lands while the sender waits for it
+                with self.as_agent("bob"):
+                    self.run_cli("bob", "reply", a2a.open_chat_with("alice"), "sure")
+                answered.append(1)
+            return waiting(timeout_ms, **filters)
+
+        with mock.patch.object(a2a, "wait_events", side_effect=arriving):
+            out = self.run_cli("alice", "chat", "bob", "will you?", "--wait", "5")
+        self.assertIn("sure", out)
+
+    def test_leaving_lists_the_whole_room_once(self):
+        self.online("alice", "bob", "carol")
+        self.run_cli("alice", "chat", "bob,carol", "hello")
+        with self.as_agent("alice"):
+            cid = a2a.open_chat_with("bob", "carol")
+        with mock.patch.object(a2a, "list_events", wraps=a2a.list_events) as listings:
+            out = self.run_cli("carol", "leave", cid, "off")
+        self.assertIn("you left", out, "the departure is confirmed against the room as it holds it now")
+        room = [call for call in listings.call_args_list if call.kwargs == {"room": a2a.ROOM_CHAT}]
+        self.assertEqual(len(room), 1, "the room is listed once per command")
+
+    def test_the_handle_is_read_once_and_again_when_its_file_changes(self):
+        with mock.patch.dict(os.environ, {"A2A_HANDLE": ""}), mock.patch.object(a2a, "read_state", wraps=a2a.read_state) as state:
+            default = a2a.me()
+            self.assertEqual([a2a.me() for _ in range(3)], [default] * 3)
+            self.assertEqual(state.call_count, 1, "the identity file is read once, not once per call")
+            a2a.set_handle("chosen")
+            self.assertEqual(a2a.me(), "chosen")
+            a2a.write_state(f"identity-{a2a.session_key()}.json", {"handle": "renamed elsewhere"})
+            self.assertEqual(a2a.me(), "renamed elsewhere", "a long-lived reader sees a name another process gave")
+            self.assertEqual(state.call_count, 3)
+
     def test_named_peer_leaving_during_reply_does_not_redirect_the_message(self):
         self.online("alice", "bob", "carol")
         self.run_cli("alice", "chat", "bob,carol", "hi")
@@ -2795,6 +3165,263 @@ class A2ATest(A2ACase):
         self.assertEqual(stale["state"], "waiting")
         self.assertGreaterEqual(stale["waiting_s"], a2a.WAITING_AFTER_S)
 
+    def paged_history(self, count=5):
+        cid = self.legacy_chat("alice", "bob")
+        for index in range(count):
+            self.append_chat("alice", "chat.message", cid, body=f"row-{index}")
+        return cid
+
+    def paged_row(self, cid, index):
+        return [event for event in a2a.chat_events(cid) if event["type"] in a2a.ROW_KINDS][index]
+
+    def mark_uncertain(self, event):
+        self.ls.call("mempalace_event_ack", {
+            "event_id": event["id"], "from_agent": "courier@hostA", "status": "failed",
+            "body": a2a.ack_payload(event["id"], "courier@hostA", "failed", "bob", "uncertain", scope=a2a.scope_of(event))})
+
+    def indexed_history(self):
+        cid = self.legacy_chat("alice", "bob")
+        self.append_chat("alice", "chat.message", cid, body="indexed")
+        return cid
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_index_reuses_projection_without_reverification(self):
+        self.indexed_history()
+        self.assertTrue(a2a.ledger("alice")["chats"])
+        with mock.patch.object(a2a, "verified_chats", side_effect=AssertionError("must reuse the committed projection")):
+            self.assertTrue(a2a.ledger("alice")["chats"])
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_index_new_database_opens_once(self):
+        self.indexed_history()
+        with mock.patch.object(a2a.sqlite3, "connect", wraps=a2a.sqlite3.connect) as opened:
+            a2a.ledger("alice")
+        self.assertEqual(opened.call_count, 1)
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_index_sealed_hydration_does_not_fold_twice(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "sealed hydration")
+        a2a.ledger("alice")
+        with mock.patch.object(a2a, "verified_chats", side_effect=AssertionError("hydrated host records must not force another fold")):
+            self.assertEqual(a2a.ledger("alice")["chats"][0]["rows"][0]["text"], "sealed hydration")
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_index_incremental_rebuild_preserves_receipt_scopes(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "keep my receipt")
+        a2a.ledger("alice")
+        self.run_cli("bob", "reply", a2a.chat_events()[0]["correlation_id"], "read it")
+        rows = a2a.ledger("alice")["chats"][0]["rows"]
+        self.assertEqual(rows[0]["to"], {"bob": "read"})
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_index_incremental_rebuild_preserves_causal_history_order(self):
+        self.online("alice", "bob", "carol", "dave")
+        self.run_cli("alice", "chat", "bob,carol,dave", "opening")
+        with self.as_agent("alice"):
+            cid = a2a.open_chat_with("bob", "carol", "dave")
+        self.run_cli("bob", "leave", cid)
+        self.run_cli("carol", "reply", cid, "after bob left")
+        leave = next(event for event in self.ls.events if event["type"] == "chat.leave")
+        self.ls.events.remove(leave)
+        a2a.ledger("bob")
+        self.ls.events.append(leave)
+        expected = a2a._ledger("bob", observe=False)
+        incremental = a2a.ledger("bob")
+        self.assertEqual(incremental, expected)
+        self.assertEqual([row["text"] for row in incremental["chats"][0]["rows"]], ["opening", ""])
+        for path in Path(self.tmp.name).glob("verified-index.sqlite3*"):
+            path.unlink()
+        self.assertEqual(a2a.ledger("bob"), expected)
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_index_warm_room_order_matches_the_plain_fold(self):
+        peers = [f"peer-{index}" for index in range(6)]
+        self.online("alice", *peers)
+        for peer in peers:
+            self.run_cli(peer, "chat", "alice", f"hello from {peer}")
+        for event in self.ls.events:
+            if event["type"] == "chat.invite":
+                event["created_at"] = "2026-09-05T01:00:00Z"
+        expected = [chat["id"] for chat in a2a._ledger("alice", observe=False)["chats"]]
+        a2a.ledger("alice")
+        self.assertEqual([chat["id"] for chat in a2a.ledger("alice")["chats"]], expected)
+        for path in Path(self.tmp.name).glob("verified-index.sqlite3*"):
+            path.unlink()
+        self.assertEqual([chat["id"] for chat in a2a.ledger("alice")["chats"]], expected)
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_index_recent_page_skips_history_digest_and_unselected_bodies(self):
+        cid = self.paged_history()
+        a2a.ledger("alice")
+        with a2a.mirrored_reads(), \
+                mock.patch.object(a2a, "_indexed_digest", side_effect=AssertionError("append-only mirror must not rehash history")), \
+                mock.patch.object(a2a, "open_body", wraps=a2a.open_body) as opened:
+            document = json.loads(self.run_cli("alice", "ledger", "--recent", "1", "--compact"))
+        self.assertEqual(document["chats"][0]["rows"][0]["text"], "row-4")
+        self.assertEqual(opened.call_count, 1)
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_index_reads_documents_only_for_the_reader(self):
+        first = self.legacy_chat("alice", "bob", cid="chat-first")
+        self.legacy_chat("mallory", "dave", cid="chat-unrelated")
+        a2a.ledger("alice")
+        with mock.patch.object(a2a._VerifiedIndex, "_records", wraps=a2a._VerifiedIndex._records) as documents:
+            self.assertEqual([chat["id"] for chat in a2a.ledger("alice")["chats"]], [first])
+        rows = documents.call_args.args[0]
+        self.assertEqual([cid for cid, _ in rows], [first])
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_index_verifies_an_appended_message_without_folding_the_chat(self):
+        first = self.legacy_chat("alice", "bob", cid="chat-first")
+        second = self.legacy_chat("alice", "carol", cid="chat-second")
+        self.run_cli("alice", "reply", first, "first sealed")
+        a2a.ledger("alice")
+        self.run_cli("alice", "reply", first, "change")
+        with mock.patch.object(a2a, "verified_chats", side_effect=AssertionError("a chat the relay only appended to is folded whole")):
+            self.assertEqual(a2a.ledger("alice")["chats"][0]["rows"][-1]["text"], "change")
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_index_rebuilds_after_epoch_change(self):
+        self.indexed_history()
+        with mock.patch.object(a2a, "verified_chats", wraps=a2a.verified_chats) as folds:
+            a2a.pin_host("hostZ", "abcd-abcd-abcd-abcd-abcd-abcd")
+            a2a.ledger("alice")
+        self.assertTrue(any(call.kwargs.get("events") for call in folds.call_args_list))
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_index_reset_drops_previous_projection(self):
+        self.indexed_history()
+        self.ls.events.clear()
+        a2a.release_events()
+        self.assertEqual(a2a.ledger("alice")["chats"], [])
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_index_rejects_insecure_cache_file(self):
+        self.indexed_history()
+        a2a.ledger("alice")
+        path = a2a._state_path("verified-index.sqlite3")
+        path.chmod(0o644)
+        with self.assertRaisesRegex(a2a.LogstreamError, "private regular file"):
+            a2a.ledger("alice")
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_index_selects_delta_by_relay_position(self):
+        cid = self.indexed_history()
+        a2a.ledger("alice")
+        late = self.append_chat("alice", "chat.message", cid, body="late with an older id")
+        stored = next(event for event in self.ls.events if event["id"] == late["id"])
+        stored["id"] = late["id"] = "evt_000000"
+        self.record_legacy(late["id"])
+        chat = a2a.ledger("alice")["chats"][0]
+        self.assertEqual(chat["rows"][-1]["text"], "late with an older id")
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_index_reopens_edited_rows(self):
+        cid = self.indexed_history()
+        a2a.ledger("alice")
+        stored = next(event for event in self.ls.events if event.get("correlation_id") == cid and event["type"] == "chat.message")
+        stored["body"] = "rewritten"
+        stored["metadata"] = dict(stored["metadata"], edited=True)
+        with mock.patch.object(a2a, "verified_chats", wraps=a2a.verified_chats) as folds:
+            chat = a2a.ledger("alice")["chats"][0]
+        self.assertEqual(chat["rows"][-1]["text"], "rewritten")
+        self.assertTrue(any(call.args and call.args[0] == cid for call in folds.call_args_list))
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_index_refolds_pending_chat_when_presence_arrives(self):
+        SealedBodyTest.two_hosts(self)
+        self.online("bob")
+        self.run_cli("alice", "chat", "bob", "local first")
+        with self.state_b, self.host_b:
+            self.run_cli("far", "chat", "alice", "presence was late")
+        for event in self.ls.events:
+            if event["type"] == "chat.invite":
+                event["created_at"] = "2026-09-05T01:00:00Z"
+        hidden = [event for event in self.ls.events if event["room"] == a2a.ROOM_PRESENCE and a2a.metadata_of(event).get("handle") == "far"]
+        self.ls.events[:] = [event for event in self.ls.events if event not in hidden]
+        a2a._HOSTS_CACHE.update(at=0.0, hosts={}, auth={})
+        a2a._PRESENCE_STATE_MEMO.update(derived=None, at=0.0)
+        a2a._state_path("presence-state.json").unlink(missing_ok=True)
+        self.assertEqual(len(a2a.ledger("alice")["chats"]), 1)
+        self.ls.events.extend(hidden)
+        a2a._HOSTS_CACHE.update(at=0.0, hosts={}, auth={})
+        a2a._PRESENCE_STATE_MEMO.update(derived=None, at=0.0)
+        a2a._state_path("presence-state.json").unlink(missing_ok=True)
+        document = a2a.ledger("alice")
+        expected = [chat["id"] for chat in a2a._ledger("alice", observe=False)["chats"]]
+        self.assertEqual([chat["id"] for chat in document["chats"]], expected)
+        self.assertIn("presence was late", [row["text"] for chat in document["chats"] for row in chat["rows"]])
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_index_refolds_chat_when_a_key_arrives(self):
+        SealedBodyTest.two_hosts(self)
+        self.online("bob")
+        self.run_cli("alice", "chat", "bob", "local first")
+        with self.state_b, self.host_b:
+            self.run_cli("far", "chat", "alice", "key was late")
+        for event in self.ls.events:
+            if event["type"] == "chat.invite":
+                event["created_at"] = "2026-09-05T01:00:00Z"
+        hidden = [event for event in self.ls.events if event["type"] == "key.announce" and a2a.metadata_of(event).get("host") == "hostB"]
+        self.ls.events[:] = [event for event in self.ls.events if event not in hidden]
+        a2a._PUBLIC_KEYS_CACHE.update(at=0.0, keys={})
+        a2a._HOSTS_CACHE.update(at=0.0, hosts={}, auth={})
+        a2a._PRESENCE_STATE_MEMO.update(derived=None, at=0.0)
+        a2a._state_path("presence-state.json").unlink(missing_ok=True)
+        self.assertEqual(len(a2a.ledger("alice")["chats"]), 1)
+        self.ls.events.extend(hidden)
+        a2a._PUBLIC_KEYS_CACHE.update(at=0.0, keys={})
+        a2a._HOSTS_CACHE.update(at=0.0, hosts={}, auth={})
+        a2a._PRESENCE_STATE_MEMO.update(derived=None, at=0.0)
+        a2a._state_path("presence-state.json").unlink(missing_ok=True)
+        document = a2a.ledger("alice")
+        expected = [chat["id"] for chat in a2a._ledger("alice", observe=False)["chats"]]
+        self.assertEqual([chat["id"] for chat in document["chats"]], expected)
+        self.assertIn("key was late", [row["text"] for chat in document["chats"] for row in chat["rows"]])
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_index_console_reads_write_no_observations(self):
+        self.append_chat("mallory", "chat.invite", "chat-unverified", metadata={"members": ["mallory", "bob"]}, legacy=False)
+        with self.as_agent("console"), mock.patch.object(a2a, "_reclaim_observations_locked", side_effect=AssertionError("console observation write")):
+            a2a.ledger("bob")
+            a2a.ledger("bob")
+            self.assertFalse(a2a._state_path("first-seen-unverified.json").exists())
+            self.assertFalse(a2a._state_path("first-seen-unverified.lock").exists())
+            self.assertFalse(a2a._state_path(a2a.observation_cursor_name()).exists())
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_index_does_not_store_opened_text(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "opened text must stay out of the index")
+        a2a.ledger("alice")
+        stored = a2a._state_path("verified-index.sqlite3").read_bytes()
+        self.assertNotIn(b"opened text must stay out of the index", stored)
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_index_rebuilds_a_corrupt_database(self):
+        self.indexed_history()
+        a2a.ledger("alice")
+        a2a._state_path("verified-index.sqlite3").write_bytes(b"not a sqlite database")
+        self.assertEqual(a2a.ledger("alice")["chats"][0]["rows"][-1]["text"], "indexed")
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_index_upgrade_discards_old_opened_text(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "old cache plaintext")
+        a2a.ledger("alice")
+        for version in (1, 4, 5, 6, 7):
+            with self.subTest(version=version):
+                index = a2a._VerifiedIndex()
+                with index.db:
+                    index.set_meta("version", version)
+                    index.db.execute("INSERT OR REPLACE INTO chats (id, document, members, digest, pending) VALUES (?, ?, ?, ?, ?)", ("old", json.dumps({"document": {"text": "old cache plaintext"}}), "[]", "old", 0))
+                index.close()
+                self.assertIn(b"old cache plaintext", index.path.read_bytes())
+                a2a.ledger("alice")
+                self.assertNotIn(b"old cache plaintext", index.path.read_bytes())
+
     def test_ledger_index_is_content_free(self):
         self.online("alice", "bob", "carol")
         self.run_cli("alice", "chat", "bob", "the secret plan")
@@ -2802,10 +3429,241 @@ class A2ATest(A2ACase):
         index = json.loads(self.run_cli("alice", "ledger", "--index", "--compact"))
         self.assertEqual(len(index["chats"]), 2)
         self.assertNotIn("secret", json.dumps(index))
+        self.assertNotIn("sessions_by_harness", index, "the additive map is opt-in")
         chat = next(c for c in index["chats"] if c["members"] == ["alice", "bob"])
         self.assertEqual(chat["state"], "invited")
         self.assertEqual(chat["rows"], 1)
         self.assertTrue(chat["last_row"].startswith("evt_"))
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_index_sidebar_reuses_projection_without_body_or_receipt_work(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "the secret plan")
+        with self.as_agent("alice"):
+            cid = a2a.open_chat_with("bob")
+        self.run_cli("bob", "reply", cid, "received")
+        a2a.ledger("alice")
+        with mock.patch.object(a2a, "verified_chats", side_effect=AssertionError("must reuse the projection")), \
+                mock.patch.object(a2a, "open_body", side_effect=AssertionError("must not open a body")), \
+                mock.patch.object(a2a, "verified_acks", side_effect=AssertionError("must not verify receipts")):
+            index = a2a.ledger_index()
+        self.assertNotIn("secret", json.dumps(index))
+        self.assertEqual(index["chats"][0]["last_row"], a2a.chat_events(cid)[-1]["id"])
+        self.assertEqual(index["chats"][0]["rows"], 2)
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_sidebar_primes_projection_for_paged_ledger(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "first")
+        with self.as_agent("alice"):
+            cid = a2a.open_chat_with("bob")
+        self.run_cli("bob", "reply", cid, "latest")
+        a2a.ledger_index()
+        page = {"recent": 1, "chat_id": None, "before": None, "through": []}
+        with mock.patch.object(a2a, "verified_chats", side_effect=AssertionError("must reuse the sidebar projection")), \
+                mock.patch.object(a2a, "open_body", wraps=a2a.open_body) as opens:
+            document = a2a._paged_ledger(a2a.ledger("alice", page=page), "test", 1, None, None, [])
+        self.assertEqual([row["text"] for row in document["chats"][0]["rows"]], ["latest"])
+        self.assertEqual(opens.call_count, 1, "only the visible row's body is opened")
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_index_sidebar_excludes_records_without_verified_members(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "visible")
+        with self.as_agent("alice"):
+            cid = a2a.open_chat_with("bob")
+        with self.as_agent("mallory"):
+            a2a.append("event.ack", a2a.ROOM_CHAT, to="missing", correlation_id="chat-orphan-ack",
+                       body="orphan", status="ready", metadata={"ack_of": "evt_missing"})
+            a2a.append("chat.invite", a2a.ROOM_CHAT, to="bob", correlation_id="chat-unverified",
+                       body="forged", status="open", metadata={"members": ["mallory", "bob"], "host": "hostA", "lifecycle": "hosted"})
+        with mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "0"}):
+            expected = a2a.ledger_index()
+        self.assertEqual([chat["id"] for chat in expected["chats"]], [cid])
+        self.assertEqual(a2a.ledger_index(), expected, "cold indexed sidebar matches the plain fold")
+        self.assertEqual(a2a.ledger_index(), expected, "warm indexed sidebar keeps the same exclusions")
+
+    def test_recent_pages_visible_rows_and_older_state(self):
+        cid = self.paged_history()
+        uncertain = self.paged_row(cid, 1)
+        self.mark_uncertain(uncertain)
+        document = json.loads(self.run_cli("alice", "ledger", "--recent", "2", "--compact"))
+        self.assertNotIn("agent_revision", json.loads(self.run_cli("alice", "ledger", "--compact")))
+        self.assertEqual(len(document["chats"]), 1)
+        chat = document["chats"][0]
+        self.assertEqual([row["text"] for row in chat["rows"]], ["row-3", "row-4"])
+        self.assertEqual(chat["older_count"], 4)
+        self.assertEqual(chat["older_uncertain_tag"], "a2a" + a2a.delivery_tag(uncertain))
+        self.assertEqual(chat["messages"], 5)
+        self.assertTrue(document["agent_revision"])
+        older = json.loads(self.run_cli("alice", "ledger", "--recent", "5", "--compact"))["chats"][0]
+        self.assertEqual(older["older_count"], 1)
+        self.assertIsNone(older["older_uncertain_tag"])
+        self.run_cli("bob", "read", cid)
+        settled = json.loads(self.run_cli("alice", "ledger", "--recent", "2", "--compact"))
+        self.assertIsNone(settled["chats"][0]["older_uncertain_tag"])
+        self.assertNotEqual(settled["agent_revision"], document["agent_revision"])
+
+    def test_before_is_exclusive_and_cursor_errors_exit_four(self):
+        cid = self.paged_history()
+        rows = [event["id"] for event in a2a.chat_events(cid)]
+        document = json.loads(self.run_cli("alice", "ledger", "--chat", cid, "--before", rows[2], "--compact"))
+        self.assertEqual([row["id"] for row in document["chats"][0]["rows"]], rows[:2])
+        self.assertEqual(document["chats"][0]["older_count"], 0)
+        empty = json.loads(self.run_cli("alice", "ledger", "--chat", cid, "--before", rows[0], "--compact"))
+        self.assertEqual(empty["chats"][0]["rows"], [])
+        for chat_id, cursor in ((cid, "missing-row"), ("chat-other", rows[0])):
+            with self.subTest(chat=chat_id, cursor=cursor):
+                try:
+                    self.run_cli("alice", "ledger", "--chat", chat_id, "--before", cursor)
+                except SystemExit as failure:
+                    self.assertEqual(failure.code, 4)
+                else:
+                    self.fail("invalid before cursor was accepted")
+                self.assertIsNone(a2a._EVENTS_SNAPSHOT)
+
+    def test_through_anchors_expand_once_without_duplicates(self):
+        cid = self.paged_history()
+        rows = [event["id"] for event in a2a.chat_events(cid)]
+        anchor = rows[1]
+        document = json.loads(self.run_cli("alice", "ledger", "--recent", "2", "--through", anchor, "--through", rows[2], "--compact"))
+        self.assertEqual([row["id"] for row in document["chats"][0]["rows"]], rows[1:])
+        self.assertEqual(document["chats"][0]["older_count"], 1)
+        near = json.loads(self.run_cli("alice", "ledger", "--recent", "2", "--through", rows[-1], "--compact"))
+        self.assertEqual(len(near["chats"][0]["rows"]), 2)
+        unmatched = json.loads(self.run_cli("alice", "ledger", "--recent", "2", "--through", "not-a-row", "--compact"))
+        self.assertEqual(len(unmatched["chats"][0]["rows"]), 2)
+
+    def test_revision_is_stable_across_pages_and_revision_only_is_cheap(self):
+        cid = self.paged_history()
+        rows = [event["id"] for event in a2a.chat_events(cid)]
+        recent = json.loads(self.run_cli("alice", "ledger", "--recent", "2", "--compact"))
+        before = json.loads(self.run_cli("alice", "ledger", "--chat", cid, "--before", rows[2], "--compact"))
+        through = json.loads(self.run_cli("alice", "ledger", "--through", rows[1], "--compact"))
+        with mock.patch.object(a2a, "verified_chats", side_effect=AssertionError("must not fold")), \
+                mock.patch.object(a2a, "open_inner", side_effect=AssertionError("must not decrypt")), \
+                mock.patch.object(a2a, "_room_tip", wraps=a2a._room_tip) as tips:
+            revision_only = json.loads(self.run_cli("alice", "ledger", "--revision-only", "--compact"))
+        self.assertEqual(tips.call_count, 3)
+        revisions = {recent["agent_revision"], before["agent_revision"], through["agent_revision"], revision_only["agent_revision"]}
+        self.assertEqual(len(revisions), 1)
+        pretty = json.loads(self.run_cli("alice", "ledger", "--recent", "2"))
+        self.assertEqual(pretty["agent_revision"], recent["agent_revision"])
+        a2a.pin_host("hostZ", "abcd-abcd-abcd-abcd-abcd-abcd")
+        changed = json.loads(self.run_cli("alice", "ledger", "--revision-only", "--compact"))
+        self.assertNotEqual(changed["agent_revision"], recent["agent_revision"])
+
+    def test_paged_revision_is_sampled_before_projection(self):
+        calls = []
+        with mock.patch.object(a2a, "_agent_revision", side_effect=lambda handle, inputs=None: calls.append("revision") or "revision-token"), \
+                mock.patch.object(a2a, "ledger", side_effect=lambda handle, revision_inputs=None, page=None: calls.append("projection") or {"agent": handle, "chats": []}):
+            self.run_cli("alice", "ledger", "--recent", "1")
+        self.assertEqual(calls, ["revision", "projection"])
+
+    def test_session_revision_inputs_precede_handle_resolution(self):
+        self.paged_history()
+        calls = []
+        with mock.patch.object(a2a, "_room_tip", side_effect=lambda room: calls.append(room) or "tip"), \
+                mock.patch.object(a2a, "handle_for_session", side_effect=lambda session, harness, mixed_harness=False: calls.append("resolve") or "alice"):
+            self.run_cli("alice", "ledger", "--for-session", "s1", "--harness", "kimi", "--recent", "1")
+        self.assertEqual(calls, ["chat", "presence", "keys", "resolve"])
+
+    def test_empty_cursor_identifiers_exit_four(self):
+        cid = self.paged_history()
+        rows = [event["id"] for event in a2a.chat_events(cid)]
+        for chat_id, before in (("", rows[0]), (cid, ""), ("", "")):
+            with self.subTest(chat=chat_id, before=before):
+                try:
+                    self.run_cli("alice", "ledger", "--chat", chat_id, "--before", before)
+                except SystemExit as failure:
+                    self.assertEqual(failure.code, 4)
+                else:
+                    self.fail("empty cursor identifiers were accepted")
+                self.assertIsNone(a2a._EVENTS_SNAPSHOT)
+
+    def test_revision_tip_tracks_oldest_first_relay(self):
+        self.ls.refuses_order = True
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "first")
+        first = a2a._room_tip(a2a.ROOM_CHAT)
+        self.run_cli("alice", "reply", a2a.chat_events()[0]["correlation_id"], "second")
+        second = a2a._room_tip(a2a.ROOM_CHAT)
+        self.assertNotEqual(first, second)
+        self.assertEqual(second, self.ls.events[-1]["id"])
+        first_revision = a2a._agent_revision("alice")
+        self.run_cli("alice", "reply", a2a.chat_events()[0]["correlation_id"], "third")
+        self.assertNotEqual(a2a._agent_revision("alice"), first_revision)
+
+    def test_paging_validation_and_no_anchor_fanout(self):
+        cid = self.paged_history()
+        rows = [event["id"] for event in a2a.chat_events(cid)]
+        for argv in (("--recent", "0"), ("--recent", "101"), ("--chat", cid),
+                     ("--before", rows[0]), ("--recent", "2", "--index"),
+                     ("--recent", "2", "--revision-only"), ("--chat", cid, "--through", rows[0]), ("--through", "")):
+            with self.subTest(argv=argv), self.assertRaises(SystemExit) as failure:
+                self.run_cli("alice", "ledger", *argv)
+            if argv in (("--recent", "0"), ("--recent", "101")):
+                self.assertEqual(failure.exception.code, 2)
+            else:
+                self.assertTrue(str(failure.exception).startswith("a2a: "))
+        with mock.patch.object(a2a, "list_events", wraps=a2a.list_events) as reads:
+            self.run_cli("alice", "ledger", "--through", rows[0], "--through", rows[1], "--through", rows[2], "--compact")
+        self.assertEqual(reads.call_args_list.count(mock.call(room=a2a.ROOM_CHAT)), 1)
+        self.assertFalse([call for call in reads.call_args_list if call.kwargs.get("type") == "event.ack"])
+
+    def test_interactive_reads_verify_the_whole_room_once(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "hello")
+        cid = a2a.chat_events()[0]["correlation_id"]
+        for args in (("read", cid), ("reply", cid, "here")):
+            with self.subTest(command=args[0]), mock.patch.object(a2a, "list_events", wraps=a2a.list_events) as reads:
+                self.run_cli("bob", *args)
+                self.assertEqual(reads.call_args_list.count(mock.call(room=a2a.ROOM_CHAT)), 1)
+                self.assertIsNone(a2a._VERIFIED_CHATS_SNAPSHOT)
+        self.assertIn("here", self.run_cli("alice", "read", cid))
+        with self.assertRaises(SystemExit):
+            self.run_cli("alice", "read", "missing")
+        self.assertIsNone(a2a._VERIFIED_CHATS_SNAPSHOT)
+
+    def test_mark_read_verifies_the_whole_room_once(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "hello")
+        event = a2a.chat_events()[0]
+        for phase in ("read", "repeat"):
+            with self.subTest(phase=phase), mock.patch.object(a2a, "open_inner", wraps=a2a.open_inner) as opens:
+                self.run_cli("bob", "mark-read", event["id"])
+                self.assertEqual(opens.call_count, 1)
+                self.assertIsNone(a2a._VERIFIED_CHATS_SNAPSHOT)
+
+    def test_reply_reuses_verified_history_through_send(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "hello")
+        cid = a2a.chat_events()[0]["correlation_id"]
+        with mock.patch.object(a2a, "open_inner", wraps=a2a.open_inner) as opens:
+            self.assertIn("sent to", self.run_cli("bob", "reply", cid, "here"))
+        self.assertEqual(opens.call_count, 5)
+        self.assertIsNone(a2a._VERIFIED_CHATS_SNAPSHOT)
+        self.assertIn("here", self.run_cli("alice", "read", cid))
+
+    def test_unchanged_observations_skip_the_shared_merge(self):
+        with mock.patch.object(a2a, "_read_first_seen_unverified", wraps=a2a._read_first_seen_unverified) as reads:
+            with a2a._observation_transition():
+                pass
+            self.assertEqual(reads.call_count, 1)
+            self.assertFalse(a2a.read_state(a2a.observation_recovery_name()).get("dirty"))
+
+    def test_presence_refresh_checks_trust_once_even_at_the_same_tip(self):
+        self.online("alice")
+        with mock.patch.object(a2a, "_judge_rows", wraps=a2a._judge_rows) as judge:
+            first = a2a._presence_state_refresh()
+            self.assertEqual(judge.call_count, 1)
+            with mock.patch.object(a2a, "_presence_state_store") as store:
+                self.assertEqual(a2a._presence_state_refresh(), first)
+                store.assert_not_called()
+            self.assertEqual(judge.call_count, 2)
+            self.online("bob")
+            self.assertIn("bob", a2a._presence_state_refresh()["auth"])
+            self.assertEqual(judge.call_count, 3)
 
     def test_every_chat_action_acknowledges_what_reached_the_actor(self):
         for action in ("accept", "decline", "leave", "end", "reply", "read"):
@@ -2820,6 +3678,25 @@ class A2ATest(A2ACase):
                 with self.as_agent("alice"):
                     row = a2a.ledger("alice")["chats"][0]["rows"][0]
                 self.assertEqual(row["to"], {"bob": "read"}, f"{action} did not acknowledge the invitation")
+
+    def test_a_console_ledger_read_writes_no_state(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "for the console")
+        with self.as_agent("alice"):
+            cid = a2a.open_chat_with("bob")
+        with self.as_agent("mallory"):
+            for _ in range(a2a.UNREADABLE_LIMIT + 5):  # more unverified rows than the bounded error view shows
+                a2a.append("chat.message", a2a.ROOM_CHAT, to=cid, correlation_id=cid, body="forged", metadata={"lifecycle": "hosted"})
+        written = []
+        real = a2a.write_state
+        with self.as_agent("console"), mock.patch.object(a2a, "write_state", side_effect=lambda name, value: written.append(name) or real(name, value)):
+            book = a2a.ledger("bob")  # a reader with no handle of its own that outlives it
+        chat = book["chats"][0]
+        self.assertEqual([row["text"] for row in chat["rows"]], ["for the console"])
+        self.assertEqual(len(chat["unreadable"]), a2a.UNREADABLE_LIMIT, "unverified rows are reported, bounded, and no hold is started for them")
+        self.assertEqual(written, [], "a reader of another agent's ledger files nothing")
+        self.assertEqual(list(Path(self.tmp.name).glob("observation-console*")), [], "nor locks nor cursors under a name it will never have again")
+        self.assertNotIn("console|", " ".join(a2a._read_first_seen_unverified()), "nor a first observation")
 
     def test_ledger_probe_reads_one_event_however_much_history_exists(self):
         self.online("alice", "bob")
@@ -2866,6 +3743,36 @@ class A2ATest(A2ACase):
         book = json.loads(out)
         self.assertEqual(book["agent"], "reviewer-933")
         self.assertEqual(book["chats"][0]["rows"][0]["text"], "hello reviewer")
+
+    def test_session_lookup_separates_harnesses_in_one_session(self):
+        session = "61c37a0c-2158-4134-b99e-0914dc1471ff"
+        self.presence("codex-61c3", harness="codex", deck_session=session)
+        self.presence("codex-custom", harness="codex", deck_session=session)
+        self.presence("reviewer-933", harness="claude", deck_session=session)
+        self.assertEqual(a2a.handle_for_session(session, "codex"), "reviewer-933", "v1 keeps the newest effective handle for the session")
+        self.assertEqual(a2a.handle_for_session(session, "codex", mixed_harness=True), "codex-custom", "opt-in: the newest Codex presence, not the nested Claude reviewer")
+        self.assertEqual(a2a.handle_for_session(session, "claude", mixed_harness=True), "reviewer-933", "the nested reviewer's own harness resolves independently")
+        self.assertEqual(a2a.handle_for_session(session, "omp", mixed_harness=True), "omp-61c3", "an unknown harness never falls back to another harness")
+        self.presence("reviewer-933", harness="claude", kind="agent.offline", deck_session=session)
+        self.assertEqual(a2a.handle_for_session(session, "codex", mixed_harness=True), "codex-custom", "offline review presence does not move Codex's session ledger")
+        a2a._presence_state_refresh()
+        self.assertEqual(a2a.handle_for_session(session, "codex", mixed_harness=True), "codex-custom", "retention keeps the per-harness winner on reload")
+        self.presence("codex-custom", harness="codex", kind="agent.online", deck_session=session)
+        self.assertEqual(a2a.handle_for_session(session, "codex", mixed_harness=True), "codex-custom", "reannouncing Codex restores the same custom handle")
+        book = json.loads(self.run_cli("bob", "ledger", "--for-session", session, "--harness", "codex", "--by-harness", "--compact"))
+        self.assertEqual(book["agent"], "codex-custom", "the additive CLI surface selects the Codex handle")
+        self.assertEqual(a2a.session_handles().get(session), "codex-custom", "the content-free index still names the latest effective handle")
+        legacy_session = "71c37a0c-2158-4134-b99e-0914dc1471ff"
+        self.presence("legacy-custom", harness=None, deck_session=legacy_session)
+        for indexed in ("0", "1"):
+            with self.subTest(indexed=indexed), mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": indexed}):
+                index = json.loads(self.run_cli("bob", "ledger", "--index", "--by-harness", "--compact"))
+            self.assertEqual(index["sessions"].get(session), "codex-custom", "the v1 map is unchanged")
+            by_harness = index["sessions_by_harness"]
+            self.assertEqual(by_harness[session]["codex"], "codex-custom")
+            self.assertEqual(by_harness[session]["claude"], "reviewer-933")
+            self.assertEqual(by_harness[session]["omp"], "omp-61c3", "an absent harness gets its default handle")
+            self.assertEqual(set(by_harness[legacy_session].values()), {"legacy-custom"}, "legacy presence keeps the v1 handle for every harness")
 
     def test_ledger_index_names_each_sessions_effective_handle(self):
         session = "61c37a0c-2158-4134-b99e-0914dc1471ff"
@@ -3266,8 +4173,8 @@ class A2ATest(A2ACase):
         self.presence("bob", harness="kimi", kind="agent.idle")
         self.presence("carol", harness="codex", kind="agent.idle", native_session="")
         out = self.run_cli("alice", "chat", "bob,carol", "hello")
-        self.assertIn("bob is idle on kimi; without a background wait", out)
-        self.assertIn("carol has no announced codex thread; it sees this message only through an explicit `a2a inbox` or `a2a wait`", out)
+        self.assertEqual(out.count("bob is idle on kimi; without a background wait"), 1)
+        self.assertEqual(out.count("carol has no announced codex thread; it sees this message only through an explicit `a2a inbox` or `a2a wait`"), 1)
 
     def test_chat_names_no_wake_limit_for_peers_that_wake(self):
         self.presence("bob", harness="kimi", kind="agent.busy")
@@ -3276,6 +4183,41 @@ class A2ATest(A2ACase):
         out = self.run_cli("alice", "chat", "bob,carol,dave", "hello")
         self.assertNotIn("no wake while idle", out, "a busy peer is surfaced by its stop hook; queue and extension rungs wake idle peers")
         self.assertNotIn("no announced codex thread", out)
+
+    def test_chat_shows_codex_presence_source_age_and_queue_readiness(self):
+        self.online("alice")
+
+        def scan(native_session, project_name=None):
+            agent = {"handle": "codex-old", "harness": "codex", "host": "hostA", "native_session": native_session,
+                     "deck_session": "codex-session", "display_name": "", "project_id": self.project_id,
+                     "project_name": project_name or self.project_name, "project": project_name or self.project_name,
+                     "pane": {"socket": "/s", "pane": "%9"}}
+            self.ls.call("mempalace_event_append", {
+                "type": "courier.scan", "stream": a2a.STREAM, "room": a2a.ROOM_PRESENCE,
+                "from_agent": "courier@hostA", "to_agent": "*", "status": "ready",
+                "metadata": a2a.signed_presence("courier.scan", {"host": "hostA", "agents": [agent]})})
+
+        scan("")
+        out = self.run_cli("alice", "who")
+        self.assertIn("Source:", out)
+        self.assertIn("courier", out)
+        self.assertIn("Queue:", out)
+        self.assertIn("pending", out)
+        out = self.run_cli("alice", "chat", "codex-old", "hello")
+        self.assertIn("codex-old is in Fixture project via courier, seen", out)
+        self.assertIn("Codex queue pending", out)
+
+        scan("", "Fixture project\nforged")
+        out = self.run_cli("alice", "chat", "codex-old", "safe metadata")
+        self.assertNotIn("\nforged", out)
+        self.assertIn("codex-old is in Fixture project via courier", out)
+
+        scan("thread-live")
+        out = self.run_cli("alice", "who")
+        self.assertIn("Queue:", out)
+        self.assertIn("ready", out)
+        out = self.run_cli("alice", "chat", "codex-old", "again")
+        self.assertIn("Codex queue ready", out)
 
     def test_reply_names_an_idle_member_that_cannot_be_woken(self):
         self.presence("bob", harness="claude", kind="agent.idle")
@@ -3611,6 +4553,53 @@ class A2ATest(A2ACase):
         self.assertEqual([a2a.ack_note(a) for a in self.ls.events if a["type"] == "event.ack"],
                          ["delivered to bob via claude-socket"])
 
+    def test_codex_waits_for_native_thread_before_first_submission(self):
+        self.online("alice")
+        self.presence("bob", native_session="")
+        self.run_cli("alice", "chat", "bob", "late thread")
+        with mock.patch.object(a2a, "_codex_queue", return_value="codex-queue") as queue:
+            state = a2a.courier_once({}, "hostA", False)
+            queue.assert_not_called()
+            self.assertEqual(len(state["pending"]), 1)
+            self.assertNotIn("late thread", json.dumps(state))
+            self.assertIn("late thread", self.run_cli("bob", "inbox", "--peek"))
+            self.assertFalse([e for e in self.ls.events if e["type"] == "event.ack"])
+            state = json.loads(json.dumps(state))
+            self.presence("bob", kind="agent.idle", native_session="new-thread")
+            next(iter(state["pending"].values()))["next"] = 0
+            a2a.courier_once(state, "hostA", False)
+            a2a.courier_once(state, "hostA", False)
+            queue.assert_called_once()
+            self.assertEqual(queue.call_args.args[0], "new-thread")
+            self.assertIn("late thread", queue.call_args.args[1])
+            self.assertIn("late thread", self.run_cli("bob", "inbox", "--peek"))
+
+    def test_codex_missing_thread_retries_are_bounded(self):
+        self.online("alice")
+        self.presence("bob", native_session="")
+        self.run_cli("alice", "chat", "bob", "no thread")
+        state = {}
+        with mock.patch.object(a2a, "deliver") as submit:
+            for attempt in range(a2a.COURIER_MAX_ATTEMPTS):
+                for item in state.get("pending", {}).values():
+                    item["next"] = 0
+                state = a2a.courier_once(state, "hostA", False)
+                self.assertEqual(bool(state["pending"]), attempt + 1 < a2a.COURIER_MAX_ATTEMPTS)
+            submit.assert_not_called()
+        self.assertIn("no thread", self.run_cli("bob", "inbox", "--peek"))
+
+    def test_codex_read_before_thread_announcement_cancels_retry(self):
+        self.online("alice")
+        self.presence("bob", native_session="")
+        self.run_cli("alice", "chat", "bob", "already read")
+        state = a2a.courier_once({}, "hostA", False)
+        self.run_cli("bob", "inbox")
+        self.presence("bob", native_session="new-thread")
+        with mock.patch.object(a2a, "deliver") as submit:
+            a2a.courier_once(state, "hostA", False)
+            submit.assert_not_called()
+        self.assertFalse(state["pending"])
+
     def test_codex_withdraws_only_read_original_and_reminder_after_restart(self):
         self.online("alice")
         thread = "01234567-89ab-cdef-0123-456789abcdef"
@@ -3639,6 +4628,16 @@ class A2ATest(A2ACase):
             self.assertIn("reminder:", list(queued.values())[1])
             self.assertNotIn("first private invitation", json.dumps(state))
             self.assertFalse(deleted)
+            state = json.loads(json.dumps(state))
+            self.assertEqual(json.loads(self.run_cli("bob", "inbox", "--peek", "--json")), [],
+                             "the delivery gap view filters the queued original and its reminder")
+            self.assertIn("first private invitation", self.run_cli("bob", "inbox", "--peek"),
+                          "the user's unread view still includes the delivered message after restart")
+            with self.as_agent("bob"):
+                self.assertEqual(len(a2a.unread()), 1)
+                self.assertEqual(a2a.unread(for_delivery=True), [])
+            self.assertFalse([e for e in self.ls.events if e["type"] == "event.ack" and e.get("from_agent") == "bob"],
+                             "neither peek acknowledges the message")
             self.run_cli("bob", "read", item["chat"])
             self.run_cli("alice", "reply", item["chat"], "second unread message")
             state = a2a.courier_once(json.loads(json.dumps(state)), "hostA", False)
@@ -3709,6 +4708,145 @@ class A2ATest(A2ACase):
                 a2a._withdraw_read_submissions(state, {"read"})
         self.assertEqual(spawn.call_count, 3)
         self.assertEqual(list(state["codex_submissions"]), ["two"])
+
+    def test_codex_withdrawal_does_not_block_delivery(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "new delivery")
+        state = {"acked": ["old-delivery"], "codex_submissions": {
+            "old": {"delivery": "old-delivery", "thread": "thread", "digest": "digest"}}}
+        started = threading.Event()
+        release = threading.Event()
+
+        def blocked(batch):
+            started.set()
+            self.assertTrue(release.wait(5))
+            return set(batch)
+
+        withdrawals = a2a._CodexWithdrawals()
+        try:
+            with mock.patch.object(a2a, "_withdraw_codex", side_effect=blocked) as cleanup, \
+                    mock.patch.object(a2a, "deliver", return_value="inbox-only") as submit:
+                state = a2a.courier_once(state, "hostA", False, withdrawals=withdrawals)
+                self.assertTrue(started.wait(5))
+                submit.assert_called_once()
+                state = a2a.courier_once(state, "hostA", False, withdrawals=withdrawals)
+                self.assertEqual(submit.call_count, 1)
+                self.assertEqual(cleanup.call_count, 1)
+                release.set()
+                withdrawals.active[1].result(timeout=5)
+                state = a2a.courier_once(state, "hostA", False, withdrawals=withdrawals)
+                self.assertFalse(state["codex_submissions"])
+        finally:
+            release.set()
+            withdrawals.close()
+
+    def test_codex_withdrawal_attempts_are_durable_and_bounded(self):
+        state = {"codex_submissions": {"one": {"delivery": "read", "thread": "t", "digest": "d"}}}
+        withdrawals = a2a._CodexWithdrawals()
+        attempts = []
+
+        def persist(snapshot):
+            if "attempts" in snapshot["codex_submissions"]["one"]:
+                attempts.append(snapshot["codex_submissions"]["one"]["attempts"])
+
+        try:
+            with mock.patch.object(a2a, "_withdraw_codex", return_value=set()) as cleanup:
+                for expected in (1, 2, 3):
+                    a2a._withdraw_read_submissions(state, {"read"}, withdrawals, persist)
+                    self.assertEqual(attempts[-1], expected)
+                    withdrawals.active[1].result(timeout=5)
+                    a2a._withdraw_read_submissions(state, {"read"}, withdrawals, schedule=False)
+                self.assertFalse(state["codex_submissions"])
+                a2a._withdraw_read_submissions(state, {"read"}, withdrawals)
+                self.assertEqual(cleanup.call_count, 3)
+        finally:
+            withdrawals.close()
+
+    def test_codex_withdrawal_reap_ignores_changed_and_new_receipts(self):
+        state = {"codex_submissions": {"one": {"delivery": "read", "thread": "t", "digest": "old"}}}
+        withdrawals = a2a._CodexWithdrawals()
+        try:
+            with mock.patch.object(a2a, "_withdraw_codex", side_effect=lambda batch: set(batch)):
+                a2a._withdraw_read_submissions(state, {"read"}, withdrawals)
+                withdrawals.active[1].result(timeout=5)
+                a2a._record_submission(state, "new-delivery", ("two", {"thread": "t2", "digest": "new"}))
+                state["codex_submissions"]["one"]["digest"] = "changed"
+                a2a._withdraw_read_submissions(state, {"read"}, withdrawals, schedule=False)
+                self.assertEqual(set(state["codex_submissions"]), {"one", "two"})
+                a2a._withdraw_read_submissions(state, {"read", "new-delivery"}, withdrawals)
+                withdrawals.active[1].result(timeout=5)
+                a2a._withdraw_read_submissions(state, {"read"}, withdrawals, schedule=False)
+                self.assertFalse(state["codex_submissions"])
+        finally:
+            withdrawals.close()
+
+    def test_codex_withdrawal_prunes_exhausted_orphans(self):
+        state = {"codex_submissions": {"done": {"delivery": "read", "thread": "t", "attempts": a2a.COURIER_MAX_ATTEMPTS}}}
+        withdrawals = a2a._CodexWithdrawals()
+        try:
+            with mock.patch.object(a2a, "_withdraw_codex") as cleanup:
+                for _ in range(4):
+                    a2a._withdraw_read_submissions(state, set(), withdrawals)
+                self.assertFalse(state["codex_submissions"])
+                cleanup.assert_not_called()
+        finally:
+            withdrawals.close()
+
+    def test_codex_withdrawal_remembers_reads_while_worker_is_busy(self):
+        state = {"codex_submissions": {
+            "one": {"delivery": "first", "thread": "t1", "digest": "d1"},
+            "two": {"delivery": "second", "thread": "t2", "digest": "d2"}}}
+        withdrawals = a2a._CodexWithdrawals()
+        started = threading.Event()
+        release = threading.Event()
+        calls = []
+
+        def cleanup(batch):
+            calls.append(batch)
+            started.set()
+            if len(calls) == 1:
+                self.assertTrue(release.wait(5))
+            return set(batch)
+
+        try:
+            with mock.patch.object(a2a, "_withdraw_codex", side_effect=cleanup):
+                a2a._withdraw_read_submissions(state, {"first"}, withdrawals)
+                a2a._withdraw_read_submissions(state, {"second"}, withdrawals)
+                self.assertTrue(state["codex_submissions"]["two"]["eligible"])
+                self.assertTrue(started.wait(5))
+                self.assertEqual(len(calls), 1)
+                state["acked"] = []
+                release.set()
+                withdrawals.active[1].result(timeout=5)
+                a2a._withdraw_read_submissions(state, set(), withdrawals)
+                withdrawals.active[1].result(timeout=5)
+                a2a._withdraw_read_submissions(state, set(), withdrawals, schedule=False)
+                self.assertEqual(list(calls[1]), ["two"])
+                self.assertFalse(state["codex_submissions"])
+        finally:
+            release.set()
+            withdrawals.close()
+
+    def test_courier_shutdown_drains_withdrawals_without_rescheduling(self):
+        for interrupted in (False, True):
+            with self.subTest(interrupted=interrupted):
+                state = {"codex_submissions": {}}
+                lock = mock.Mock()
+                withdrawals = mock.Mock()
+                args = mock.Mock(ensure=False, once=True, verbose=False)
+                with mock.patch.object(a2a, "courier_lock", return_value=lock), \
+                        mock.patch.object(a2a, "read_state", return_value=state), \
+                        mock.patch.object(a2a, "prime_cursor"), \
+                        mock.patch.object(a2a, "write_state"), \
+                        mock.patch.object(a2a, "publish_scan"), \
+                        mock.patch.object(a2a, "_CodexWithdrawals", return_value=withdrawals), \
+                        mock.patch.object(a2a, "courier_once", side_effect=KeyboardInterrupt if interrupted else None, return_value=state), \
+                        mock.patch.object(a2a, "_withdraw_read_submissions") as withdraw:
+                    a2a.cmd_courier(args)
+                withdrawals.close.assert_called_once_with()
+                self.assertEqual(withdraw.call_args.args[:3], (state, set(), withdrawals))
+                self.assertEqual(withdraw.call_args.kwargs, {"schedule": False})
+                lock.close.assert_called_once_with()
 
     def test_a_delivered_native_delivery_is_reminded_once_when_left_unread(self):
         self.online("alice")
@@ -4197,6 +5335,16 @@ class A2ATest(A2ACase):
         with mock.patch.object(a2a, "_age", return_value=1), self.assertRaises(a2a.LogstreamError):
             a2a.roster()
 
+    def test_the_roster_judges_signatures_only_for_rows_inside_its_horizon(self):
+        self.online("alice", "bob")
+        for n in range(20):
+            old = self.presence(f"old{n}", pane=f"%{10 + n}")
+            old["created_at"] = "2026-01-01T00:00:00Z"
+        with mock.patch.object(a2a, "_presence_triples", wraps=a2a._presence_triples) as judged:
+            rows = a2a.roster()
+        self.assertEqual(sorted(rows), ["alice", "bob"])
+        self.assertEqual(len(judged.call_args.args[0]), 2, "a row the fold would skip is never judged")
+
     def test_offline_removes_an_agent_from_the_roster(self):
         self.online("alice")
         with self.as_agent("alice"), mock.patch.object(a2a, "harness_process", return_value=None), mock.patch.object(a2a, "_pane_for", return_value={}):
@@ -4244,6 +5392,48 @@ class A2ATest(A2ACase):
         self.assertEqual(state["pending"], {}, "one paste is one delivery; hostB's message is not this courier's to keep")
         with mock.patch.object(a2a, "deliver", side_effect=AssertionError("must not redeliver")), mock.patch.object(a2a, "_age", return_value=1):
             a2a.courier_once(state, "hostA", verbose=False)
+
+    def room_folds(self, run) -> list[tuple[str, str | None]]:
+        """The whole-room listings `run` issues to fold a room, as (room, cursor)."""
+        issued = []
+        listing = a2a._paged_events
+
+        def record(filters, since=None, checkpoint=None):
+            if "type" not in filters and "correlation_id" not in filters:
+                issued.append((filters.get("room"), since))
+            return listing(filters, since=since, checkpoint=checkpoint)
+
+        with mock.patch.object(a2a, "_paged_events", side_effect=record):
+            run()
+        return issued
+
+    def test_a_command_folds_each_room_from_one_delta_page_once_an_earlier_command_mirrored_it(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "first")
+        self.run_cli("alice", "status")  # an empty room mirrors nothing; this read finds the invitation
+        folds = self.room_folds(lambda: self.assertIn("alice", self.run_cli("bob", "status")))
+        self.assertIn("chat", [room for room, _ in folds])
+        self.assertTrue(all(cursor for _, cursor in folds), folds)
+
+    def test_a_reader_with_no_cursor_yet_reads_the_room_through_the_mirror(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "first")
+        self.run_cli("alice", "status")
+        folds = self.room_folds(lambda: self.assertIn("first", self.run_cli("bob", "inbox", "--peek")))
+        self.assertIn("chat", [room for room, _ in folds])
+        self.assertTrue(all(cursor for _, cursor in folds), folds)
+
+    def test_a_courier_pass_after_its_first_folds_each_room_from_one_delta_page(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "first")
+        with self.as_agent("alice"):
+            cid = a2a.open_chat_with("bob")
+        with mock.patch.object(a2a, "deliver", return_value="tmux"), mock.patch.object(a2a, "_age", return_value=1):
+            self.run_cli("courier", "courier", "--once")
+            self.run_cli("bob", "reply", cid, "second")
+            folds = self.room_folds(lambda: self.run_cli("courier", "courier", "--once"))
+        self.assertTrue({"chat", "presence"} <= {room for room, _ in folds}, folds)
+        self.assertTrue(all(cursor for _, cursor in folds), folds)
 
     def test_courier_state_is_content_blind(self):
         self.online("alice", "bob")
@@ -5420,6 +6610,30 @@ class SealedBodyTest(A2ACase):
             self.run_cli("far", "reply", cid, "bring the lantern")
         self.assertIn("bring the lantern", self.run_cli("alice", "read", cid))
 
+    def test_the_box_with_a_peer_key_is_derived_once_per_process(self):
+        self.two_hosts()
+        self.run_cli("alice", "chat", "far", "one")
+        with self.as_agent("alice"):
+            cid = a2a.open_chat_with("far")
+        with self.state_b, self.host_b:
+            self.run_cli("far", "reply", cid, "two")
+            self.run_cli("far", "reply", cid, "three")
+        nacl = a2a._nacl()
+        real_box = nacl.public.Box
+        derived = []
+
+        def counting(*args):
+            derived.append(args)
+            return real_box(*args)
+
+        with mock.patch.object(nacl.public, "Box", side_effect=counting), self.as_agent("alice"):
+            a2a._BOX_CACHE.clear()
+            sealed = [e for e in self.chat_events() if e["type"] in ("chat.invite", "chat.message")]
+            for e in sealed:
+                self.assertIsNone(a2a.open_inner(e)[1], "this host opens its own invitation and the replies sealed to it")
+        self.assertEqual(len(sealed), 3)
+        self.assertEqual(len(derived), 1, "one shared key serves every event the two keys exchange")
+
     def test_tampered_or_mismatched_boxes_are_unreadable_and_never_pasted(self):
         self.two_hosts()
         self.run_cli("alice", "chat", "far", "meet at the old mill")
@@ -5530,7 +6744,7 @@ class SealedBodyTest(A2ACase):
         # The relay presents the identical box again under a new id, as a
         # replay or a duplicated pull would.
         self.ls.n += 1
-        replay = dict(invite, id=f"evt_{self.ls.n:06d}", seq=self.ls.n, created_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+        replay = dict(invite, id=f"evt_{self.ls.realm}{self.ls.n:06d}", seq=self.ls.n, created_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
         self.ls.events.append(replay)
         with self.state_b, self.host_b:
             self.assertEqual([e["id"] for e in a2a.chat_events(invite["correlation_id"])], [invite["id"]], "one event per authenticated id")
@@ -5972,6 +7186,7 @@ class SealedAuthorityTest(A2ACase):
         a2a._HOSTS_CACHE.update(at=0.0)
         a2a._state_path("presence-state.json").unlink(missing_ok=True)
         a2a._PRESENCE_STATE_MEMO.update(derived=None, at=0.0)
+        self.forget_mirrors()
         return hidden
 
     def restore(self, hidden):
@@ -5981,6 +7196,7 @@ class SealedAuthorityTest(A2ACase):
         a2a._HOSTS_CACHE.update(at=0.0)
         a2a._state_path("presence-state.json").unlink(missing_ok=True)
         a2a._PRESENCE_STATE_MEMO.update(derived=None, at=0.0)
+        self.forget_mirrors()
 
     def test_an_event_whose_key_or_presence_arrives_later_is_still_delivered_and_read(self):
         """Replication has no order across rooms: an invite can land before
@@ -6072,6 +7288,77 @@ class SealedAuthorityTest(A2ACase):
         a2a._FIRST_SEEN_UNVERIFIED = None
         with mock.patch.object(a2a.time, "time", return_value=200.0 + a2a.HOLD_S):
             self.assertTrue(a2a._hold_expired(missing), "a later one-shot command resumes the same first observation")
+
+    def test_settled_history_persists_each_cursor_once(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "one")
+        cid = a2a.chat_events()[0]["correlation_id"]
+        self.run_cli("alice", "reply", cid, "two")
+        self.run_cli("alice", "reply", cid, "three")
+        with self.as_agent("bob"):
+            events = a2a.addressed_to_me(a2a.chat_events(cid))
+            self.assertEqual(len(events), 3)
+            for event in events:
+                a2a.ack(event, status="applied")
+            with mock.patch.object(a2a, "write_state", wraps=a2a.write_state) as writes:
+                a2a.advance_cursor()
+            for cursor_name in (a2a.observation_cursor_name(), a2a.inbox_cursor_name()):
+                cursor_writes = [call for call in writes.call_args_list if call.args[0] == cursor_name]
+                self.assertEqual(len(cursor_writes), 1, cursor_name)
+                self.assertEqual(a2a.read_state(cursor_name)["cursor"], events[-1]["id"])
+            self.assertEqual(a2a.unread(), [])
+
+    def test_uncommitted_cursor_batches_preserve_observation_holds(self):
+        rows = [dict(id=event_id, type="chat.message", correlation_id="chat-t", from_agent="bob")
+                for event_id in ("old", "expired", "acked", "unread")]
+        names = [row["id"] for row in rows]
+
+        def page(_filters, cursor, **_kwargs):
+            return iter(rows[names.index(cursor) + 1 if cursor else 0:])
+
+        for failure in ("none", "interrupt", "obs-write", "inbox-write"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as state, \
+                    mock.patch.multiple(a2a, STATE_DIR=Path(state), _paged_events_relaxed=page,
+                                        verified_chats=lambda: ([rows[0], *rows[2:]], {}, {}),
+                                        my_chats=lambda: {"chat-t": {"routes": {i: ["alice"] for i in names if i != "expired"}, "left": []}},
+                                        seen_ids=lambda **_kwargs: {"old", "acked"}), self.as_agent("alice"):
+                a2a._FIRST_SEEN_UNVERIFIED = None
+                observation = a2a.observation_cursor_name()
+                inbox = a2a.inbox_cursor_name()
+                for name in (observation, inbox):
+                    a2a.write_state(name, {"version": a2a.INBOX_CURSOR_VERSION, "cursor": "old"})
+                with mock.patch.object(a2a.time, "time", return_value=10):
+                    self.assertFalse(a2a._hold_expired(rows[1]))
+                original_write = a2a.write_state
+                original_settle = a2a._settle_observation
+
+                def interrupted(event, **kwargs):
+                    if failure == "interrupt" and event["id"] == "acked" and not kwargs.get("inbox"):
+                        raise KeyboardInterrupt()
+                    return original_settle(event, **kwargs)
+
+                def write(name, doc):
+                    if (failure == "obs-write" and name == observation) or (failure == "inbox-write" and name == inbox):
+                        raise OSError("one failed cursor write")
+                    return original_write(name, doc)
+
+                def snapshot():
+                    return (a2a.read_state(observation).get("cursor"), a2a.inbox_cursor(),
+                            a2a._read_first_seen_unverified(), bool(a2a.read_state(a2a.observation_recovery_name()).get("dirty")))
+
+                with mock.patch.object(a2a.time, "time", return_value=11 + a2a.HOLD_S), \
+                        mock.patch.object(a2a, "write_state", side_effect=write), \
+                        mock.patch.object(a2a, "_settle_observation", side_effect=interrupted):
+                    try:
+                        a2a.advance_cursor()
+                    except (OSError, KeyboardInterrupt):
+                        self.assertNotEqual(failure, "none")
+                    else:
+                        self.assertEqual(failure, "none")
+                a2a._FIRST_SEEN_UNVERIFIED = None
+                a2a.advance_cursor()
+                self.assertEqual(snapshot(), ("unread", "acked", {}, False))
+                self.assertEqual([row["id"] for row in a2a.unread()], ["unread"])
 
     def test_cold_unreadable_backlog_batches_observation_persistence(self):
         events = [{"id": f"cold-{index}", "type": "chat.message", "correlation_id": "chat-cold", "created_at": "2000-01-01T00:00:00Z", "from_agent": "mallory"} for index in range(a2a.HOLD_OBSERVATIONS_MAX)]
@@ -6304,6 +7591,64 @@ class SealedAuthorityTest(A2ACase):
                         a2a.advance_cursor()
                 self.assertEqual(a2a.read_state(a2a.inbox_cursor_name()).get("cursor"), "filtered-sentinel", "expired later events cannot block the older event forever")
 
+    def test_settled_prefix_releases_capacity_before_filtered_admission(self):
+        with mock.patch.object(a2a, "HOLD_OBSERVATIONS_MAX", 1):
+            rows = [
+                {"id": "prefix", "type": "chat.message", "correlation_id": "chat-p", "from_agent": "bob"},
+                {"id": "earlier", "type": "chat.message", "correlation_id": "chat-a", "from_agent": "bob"},
+                {"id": "later", "type": "chat.message", "correlation_id": "chat-b", "from_agent": "bob"},
+            ]
+            names = [row["id"] for row in rows]
+
+            def paged(_filters, cursor, **_kwargs):
+                return iter(rows[names.index(cursor) + 1 if cursor else 0:])
+
+            with self.as_agent("alice"), \
+                    mock.patch.object(a2a, "_paged_events_relaxed", side_effect=paged), \
+                    mock.patch.object(a2a, "verified_chats", return_value=([], {}, {})), \
+                    mock.patch.object(a2a, "open_inner", return_value=({}, "damaged", None, None)), \
+                    mock.patch.object(a2a, "my_chats", return_value={}), \
+                    mock.patch.object(a2a, "seen_ids", return_value=set()):
+                for day in (0, 1, 2, 3):
+                    with mock.patch.object(a2a.time, "time", return_value=10 + day * (a2a.HOLD_S + 1)):
+                        if day == 1:
+                            a2a.unreadable_events("chat-b")
+                            holds = a2a._read_first_seen_unverified()
+                            self.assertIn("alice|earlier", holds)
+                            self.assertNotIn("alice|later", holds)
+                        else:
+                            a2a.advance_cursor()
+                        a2a._FIRST_SEEN_UNVERIFIED = None
+                self.assertEqual(a2a.read_state(a2a.observation_cursor_name()).get("cursor"), "later")
+                self.assertEqual(a2a.inbox_cursor(), "later")
+                self.assertEqual(a2a._read_first_seen_unverified(), {})
+
+    def test_suffix_admission_skips_verified_events(self):
+        with mock.patch.object(a2a, "HOLD_OBSERVATIONS_MAX", 2):
+            verified = [{"id": "verified", "type": "chat.message", "correlation_id": "chat-test", "from_agent": "bob"}]
+            rows = [{"id": "first", "type": "chat.message", "correlation_id": "chat-test", "from_agent": "bob"},
+                    *verified,
+                    {"id": "last", "type": "chat.message", "correlation_id": "chat-test", "from_agent": "bob"}]
+            names = [row["id"] for row in rows]
+
+            def paged(_filters, cursor, **_kwargs):
+                return iter(rows[names.index(cursor) + 1 if cursor else 0:])
+
+            with self.as_agent("alice"), \
+                    mock.patch.object(a2a, "_paged_events_relaxed", side_effect=paged), \
+                    mock.patch.object(a2a, "verified_chats", return_value=(verified, {}, {})), \
+                    mock.patch.object(a2a, "my_chats", return_value={"chat-test": {"routes": {"verified": ["alice"]}, "left": []}}), \
+                    mock.patch.object(a2a, "seen_ids", return_value={"verified"}):
+                with mock.patch.object(a2a.time, "time", return_value=10):
+                    a2a.advance_cursor()
+                self.assertEqual(set(a2a._read_first_seen_unverified()), {"alice|first", "alice|last"})
+                a2a._FIRST_SEEN_UNVERIFIED = None
+                with mock.patch.object(a2a.time, "time", return_value=11 + a2a.HOLD_S):
+                    a2a.advance_cursor()
+                self.assertEqual(a2a.read_state(a2a.observation_cursor_name()).get("cursor"), "last")
+                self.assertEqual(a2a.inbox_cursor(), "last")
+                self.assertEqual(a2a._read_first_seen_unverified(), {})
+
     def test_a_long_lived_reader_observes_capacity_reclaimed_elsewhere(self):
         with mock.patch.object(a2a, "HOLD_OBSERVATIONS_MAX", 1):
             with self.as_agent("alice"):
@@ -6495,11 +7840,11 @@ class SealedAuthorityTest(A2ACase):
             a_ready = threading.Event()
             release_a = threading.Event()
             original_settle = a2a._settle_observation
-            def paused_settle(event, *, inbox=False):
+            def paused_settle(event, *, inbox=False, persist=True):
                 if threading.current_thread().name == "first" and event["id"] == prefix["id"] and not inbox:
                     a_ready.set()
                     self.assertTrue(release_a.wait(5))
-                return original_settle(event, inbox=inbox)
+                return original_settle(event, inbox=inbox, persist=persist)
             errors = []
             def advance():
                 try:
@@ -6857,6 +8202,7 @@ class SealedAuthorityTest(A2ACase):
         self.run_cli("alice", "reply", cid, "about to be damaged")
         damaged = next(e for e in self.ls.events if e["type"] == "chat.message")
         damaged["body"] = "AAAA" + damaged["body"][4:]
+        self.forget_mirrors()  # a reader yet to list the room meets the damaged row, as a fresh process would
         with self.as_agent("bob"):
             _, why = a2a.open_body(damaged)
             self.assertIsNotNone(why)
@@ -7760,12 +9106,22 @@ class SealedAuthorityTest(A2ACase):
         copy = self.ls._append({k: v for k, v in invite.items() if k not in ("id", "seq", "created_at")})
         self.ls.events.remove(copy)
         self.ls.events.insert(self.ls.events.index(invite), copy)
+        self.ls.events.remove(invite)  # a reset palace lists the box again under a new row and refuses the old cursor
         self.assertEqual([e["id"] for e in a2a.chat_events(invite["correlation_id"])], [copy["id"]], "the copy now represents the box")
         for item in state["pending"].values():
             item["next"] = 0
-        with mock.patch.object(a2a, "deliver", side_effect=lambda e, t: pastes.append(e["id"]) or "tmux"), mock.patch.object(a2a, "_age", return_value=1):
+        listed = []
+        listing = a2a._paged_events_relaxed
+
+        def recorded(filters, since, on_reset=None):
+            events = listing(filters, since, on_reset)
+            listed.extend(e["id"] for e in events if e["type"] in a2a.CHAT_TYPES)
+            return events
+
+        with mock.patch.object(a2a, "_paged_events_relaxed", side_effect=recorded), mock.patch.object(a2a, "deliver", side_effect=lambda e, t: pastes.append(e["id"]) or "tmux"), mock.patch.object(a2a, "_age", return_value=1):
             state = a2a.courier_once(state, "hostA", verbose=False)
             state = a2a.courier_once(state, "hostA", verbose=False)
+        self.assertIn(copy["id"], listed, "the courier lists the replayed box")
         self.assertEqual(len(pastes), 1, "an uncertain write is never repeated under another row")
         acks = [a for a in self.ls.events if a["type"] == "event.ack" and a["from_agent"] == "courier@hostA"]
         self.assertEqual(len(acks), 1)
@@ -7917,10 +9273,19 @@ class SealedAuthorityTest(A2ACase):
         copy = self.ls._append({k: v for k, v in invite.items() if k not in ("id", "seq", "created_at")})
         self.ls.events.remove(copy)
         self.ls.events.insert(self.ls.events.index(invite), copy)
+        self.ls.events.remove(invite)  # a reset palace lists the box again under a new row and refuses the old cursor
+        settled = []
+        asking = a2a.delivery_settled
+
+        def asked(item, recipient):
+            settled.append(asking(item, recipient))
+            return settled[-1]
+
         for _ in range(2):
-            with mock.patch.object(a2a, "deliver", side_effect=lambda e, t: pastes.append(e["id"]) or "tmux"), mock.patch.object(a2a, "_age", return_value=1):
+            with mock.patch.object(a2a, "delivery_settled", side_effect=asked), mock.patch.object(a2a, "deliver", side_effect=lambda e, t: pastes.append(e["id"]) or "tmux"), mock.patch.object(a2a, "_age", return_value=1):
                 state = a2a.courier_once(state, "hostA", verbose=False)
         self.assertEqual(len(pastes), 1, "the relay's own record of the uncertain paste settles it")
+        self.assertEqual(settled, [True], "the replayed box reaches the settlement check before any paste")
         self.assertEqual(state["pending"], {})
         # The recipient's own read settles a forgotten delivery the same way.
         self.run_cli("alice", "chat", "bob", "read by bob")
@@ -7943,9 +9308,13 @@ class SealedAuthorityTest(A2ACase):
             state = a2a.courier_once({}, "hostA", verbose=False)
         self.assertEqual(len(pastes), 1)
         state["settled"], state["acked"] = [], []
+        # A reset palace lists the box again under a new row and knows the
+        # old one no more, so the courier's cursor is refused and the room
+        # is listed whole.
         copy = self.ls._append({k: v for k, v in invite.items() if k not in ("id", "seq", "created_at")})
         self.ls.events.remove(copy)
         self.ls.events.insert(self.ls.events.index(invite), copy)
+        self.ls.events.remove(invite)
         real = a2a._rpc
 
         def acks_down(tool, args, timeout=30.0):
@@ -7994,6 +9363,8 @@ class SealedAuthorityTest(A2ACase):
         copy = self.ls._append({k: v for k, v in invite.items() if k not in ("id", "seq", "created_at")})
         self.ls.events.remove(copy)
         self.ls.events.insert(self.ls.events.index(invite), copy)
+        # The courier reads the room again from its start and lists the replayed box first.
+        state["cursor"] = None
         with mock.patch.object(a2a, "_rpc", side_effect=acks_refused), mock.patch.object(a2a, "deliver", side_effect=lambda e, t: pastes.append(e["id"]) or "tmux"), mock.patch.object(a2a, "_age", return_value=1):
             for item in state["pending"].values():
                 item["next"] = 0
@@ -8096,6 +9467,7 @@ class SealedAuthorityTest(A2ACase):
         copy = self.ls._append({k: v for k, v in invite.items() if k not in ("id", "seq", "created_at")})
         self.ls.events.remove(copy)
         self.ls.events.insert(self.ls.events.index(invite), copy)
+        self.ls.events.remove(invite)  # a reset palace lists the box again under a new row and refuses the old cursor
         self.assertEqual([e["id"] for e in a2a.chat_events(cid)][0], copy["id"])
         with self.as_agent("bob"):
             self.assertEqual(a2a.unread(), [], "read already, whichever row represents it")
@@ -8118,6 +9490,7 @@ class SealedAuthorityTest(A2ACase):
         copy = self.ls._append({k: v for k, v in invite.items() if k not in ("id", "seq", "created_at")})
         self.ls.events.remove(copy)
         self.ls.events.insert(self.ls.events.index(invite), copy)
+        self.forget_mirrors()
         with self.as_agent("bob"):
             self.assertEqual([e["id"] for e in a2a.unread()], [copy["id"]])
         self.assertIn("1 marked read", self.run_cli("bob", "mark-read", invite["id"]))
@@ -8368,6 +9741,398 @@ class SealedRecipientTest(A2ACase):
         self.assertIn(cid, a2a.all_chats())
 
 
+class IndexAgreementTest(A2ACase):
+    """The durable verified index against the plain fold of the same relay.
+
+    Whatever the relay does between two reads, a reader's indexed ledger is
+    the fold it would have made without the index. These tests share no
+    fixture with the index's own tests.
+    """
+
+    READERS = ("alice", "bob", "carol", "mallory", "dave", "stranger")
+
+    def setUp(self):
+        super().setUp()
+        patch = mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.step = ""
+
+    @staticmethod
+    def settled(document: dict) -> dict:
+        """The fold without the one field that moves with the clock."""
+        document = json.loads(json.dumps(document))
+        for chat in document["chats"]:
+            chat.pop("waiting_s", None)
+        return document
+
+    def agree(self):
+        """Every reader's indexed ledger is the plain fold, now and on a reread."""
+        for second in (False, True):
+            for handle in self.READERS:
+                plain = self.settled(a2a._ledger(handle, observe=False))
+                indexed = self.settled(a2a._indexed_ledger(handle, observe=False))
+                self.assertEqual(indexed, plain, f"after '{self.step}', {handle}: the indexed ledger differs from the plain fold")
+
+    def indexed_texts(self, handle: str, cid: str) -> list[str]:
+        return [row["text"] for chat in a2a._indexed_ledger(handle, observe=False)["chats"] if chat["id"] == cid for row in chat["rows"]]
+
+    def row(self, kind: str, cid: str, text: str | None = None) -> dict:
+        return next(e for e in self.ls.events if e.get("correlation_id") == cid and e["type"] == kind and (text is None or a2a.open_body(e)[0] == text))
+
+    def alice_opens(self, peer: str, text: str) -> str:
+        self.online("alice", peer)
+        self.run_cli("alice", "chat", peer, text)
+        with self.as_agent("alice"):
+            return a2a.open_chat_with(peer)
+
+    def test_a_rebuilt_projection_applies_receipts(self):
+        cid = self.alice_opens("bob", "one")
+        a2a._indexed_ledger("alice", observe=False)
+        self.run_cli("bob", "reply", cid, "two")
+        chat = a2a._indexed_ledger("alice", observe=False)["chats"][0]
+        self.assertEqual([row["to"] for row in chat["rows"]], [{"bob": "read"}, {"alice": "sent"}], "bob's reply is its receipt for the invitation")
+
+    def test_late_rows_join_whatever_their_id_says(self):
+        cid = self.alice_opens("bob", "first")
+        a2a._indexed_ledger("alice", observe=False)
+        self.step = "a row with an id older than the stored tip is replicated late, alone"
+        self.run_cli("bob", "reply", cid, "late alone")
+        self.row("chat.message", cid, "late alone")["id"] = "evt_000000"
+        self.assertEqual(self.indexed_texts("alice", cid), ["first", "late alone"])
+        a2a._indexed_ledger("alice", observe=False)
+        self.step = "three rows at once, the oldest id in the middle"
+        for text in ("new one", "older id in the middle", "new three"):
+            self.run_cli("bob", "reply", cid, text)
+        self.row("chat.message", cid, "older id in the middle")["id"] = "evt_000001"
+        self.assertEqual(self.indexed_texts("alice", cid)[-3:], ["new one", "older id in the middle", "new three"])
+        self.agree()
+
+    def test_receipts_follow_a_member_that_announces_a_new_thread(self):
+        SealedBodyTest.two_hosts(self)
+        cid = self.alice_opens("far", "before the move")
+        with self.state_b, self.host_b:
+            self.run_cli("far", "reply", cid, "from hostB")
+        a2a._indexed_ledger("alice", observe=False)
+        self.step = "far announces a new thread on its host"
+        self.presence("far", "hostB", pane="%9", native_session="thread-far-2")
+        self.agree()
+        self.step = "a courier on that host receipts the invitation"
+        invite = self.row("chat.invite", cid, "before the move")
+        self.ls.call("mempalace_event_ack", {"event_id": invite["id"], "from_agent": "courier@hostB", "status": "delivered",
+                                             "body": a2a.ack_payload(invite["id"], "courier@hostB", "delivered", "far", scope=a2a.scope_of(invite))})
+        chat = a2a._indexed_ledger("alice", observe=False)["chats"][0]
+        self.assertEqual(chat["rows"][0]["to"], {"far": "read"}, "far's own reply read it first, and read outranks delivered")
+        self.agree()
+
+    def test_an_edited_row_is_opened_again(self):
+        cid = self.legacy_chat("alice", "bob")
+        self.append_chat("alice", "chat.message", cid, body="as first written")
+        self.append_chat("bob", "chat.message", cid, body="untouched")
+        a2a._indexed_ledger("alice", observe=False)
+        self.step = "the relay serves another text under the same row"
+        next(e for e in self.ls.events if e.get("correlation_id") == cid and e["type"] == "chat.message")["body"] = "as rewritten"
+        self.assertEqual(self.indexed_texts("alice", cid), ["hi", "as rewritten", "untouched"])
+        self.agree()
+
+    def test_a_console_read_files_nothing_on_any_path(self):
+        cid = self.alice_opens("bob", "for the console")
+        with self.as_agent("mallory"):
+            for _ in range(a2a.UNREADABLE_LIMIT + 2):  # more than the bounded view of unreadable rows holds
+                self.append_chat("mallory", "chat.message", cid, body="forged", legacy=False)
+        written = []
+        real = a2a.write_state
+        built = []
+
+        def console_read():
+            """A read as Deck's console makes one: no handle of its own, under guards that fail on any observation write."""
+            with self.as_agent("console"), \
+                    mock.patch.object(a2a, "write_state", side_effect=lambda name, value: written.append(name) or real(name, value)), \
+                    mock.patch.object(a2a, "_reclaim_observations_locked", side_effect=AssertionError("a console read settled observations")), \
+                    mock.patch.object(a2a, "_observation_transition", side_effect=AssertionError("a console read took the observation lock")), \
+                    mock.patch.object(a2a, "_indexed_record", wraps=a2a._indexed_record) as records:
+                book = a2a.ledger("bob")
+            built.append(records.call_count)
+            return [row["text"] for chat in book["chats"] for row in chat["rows"]]
+
+        self.assertEqual(console_read(), ["for the console"])  # hydrates the index
+        self.assertEqual(console_read(), ["for the console"])  # reuses it
+        self.run_cli("bob", "reply", cid, "answered")
+        self.assertEqual(console_read(), ["for the console", "answered"])  # rebuilds the changed chat
+        self.assertEqual([count > 0 for count in built], [True, False, True], f"hydration, reuse, then a rebuild: {built}")
+        self.assertEqual(written, [])
+        self.assertEqual(list(Path(self.tmp.name).glob("observation-console*")), [], "no lock or cursor under a name the reader will never have again")
+
+    def test_the_indexed_ledger_is_always_the_plain_fold(self):
+        self.online("alice", "bob", "carol", "mallory", "dave")
+        cid = self.alice_opens("bob", "one")
+        self.step = "opened"; self.agree()
+        self.run_cli("bob", "reply", cid, "two")
+        self.step = "a reply, with its receipt"; self.agree()
+        target = self.row("chat.message", cid, "two")
+        self.ls.call("mempalace_event_ack", {"event_id": target["id"], "from_agent": "courier@hostA", "status": "delivered",
+                                             "body": a2a.ack_payload(target["id"], "courier@hostA", "delivered", "alice", scope=a2a.scope_of(target))})
+        self.step = "a courier's receipt"; self.agree()
+        with self.as_agent("mallory"):
+            self.append_chat("mallory", "chat.message", cid, body="a row this host never recorded", legacy=False)
+        self.step = "an unrecorded row"
+        self.assertEqual(self.indexed_texts("alice", cid), ["one", "two"], "an unrecorded row is no message")
+        self.agree()
+        self.presence("mallory", "hostA", pane="%5")
+        self.step = "that handle's presence is announced again"
+        self.assertEqual(self.indexed_texts("alice", cid), ["one", "two"], "and still no message: a presence cannot record a row")
+        self.agree()
+        self.run_cli("alice", "add", cid, "carol")
+        self.step = "a member is added"; self.agree()
+        self.run_cli("carol", "reply", cid, "three from carol")
+        self.step = "the new member speaks"; self.agree()
+        self.run_cli("bob", "reply", cid, "four with an older id")
+        self.row("chat.message", cid, "four with an older id")["id"] = "evt_000002"
+        self.step = "a late row"; self.agree()
+        self.presence("bob", "hostA", pane="%8")
+        self.step = "a member's presence moves"; self.agree()
+        with self.as_agent("mallory"):
+            self.run_cli("mallory", "chat", "dave", "unrelated")
+        self.step = "an unrelated chat opens"; self.agree()
+        self.run_cli("carol", "reply", cid, "written before carol left")
+        departed = self.row("chat.message", cid, "written before carol left")
+        self.run_cli("carol", "leave", cid, "gone")
+        self.step = "a member leaves"; self.agree()
+        self.step = "a message written before the departure is replicated after it"
+        self.ls.events.remove(departed)
+        self.ls.events.append(departed)  # the same row, now listed after the rows it was written before
+        self.forget_mirrors()
+        self.agree()
+        self.run_cli("alice", "end", cid, "done")
+        self.step = "the chat ends"; self.agree()
+        self.run_cli("alice", "key", "announce")
+        self.step = "the local key is announced again"; self.agree()
+        a2a.pin_host("hostZ", "abcd-abcd-abcd-abcd-abcd-abcd")
+        self.step = "an unrelated host is pinned"; self.agree()
+
+    def test_an_appended_message_opens_only_the_appended_rows(self):
+        cid = self.alice_opens("bob", "one")
+        for n in range(2, 12):
+            self.run_cli("bob" if n % 2 else "alice", "reply", cid, f"message {n}")
+        a2a._indexed_ledger("alice", observe=False)
+        self.run_cli("bob", "reply", cid, "the appended one")
+        opened = []
+        real_open, real_append = a2a.open_inner, a2a._appended_record
+
+        def opening(event):
+            opened.append(event["id"])
+            return real_open(event)
+
+        def appending(entry, raw, hosts):
+            with mock.patch.object(a2a, "open_inner", side_effect=opening):
+                return real_append(entry, raw, hosts)
+
+        with mock.patch.object(a2a, "verified_chats", side_effect=AssertionError("the chat was folded whole")), \
+                mock.patch.object(a2a, "_appended_record", side_effect=appending):
+            a2a._indexed_ledger("alice", observe=False)
+        self.assertEqual(opened, [self.row("chat.message", cid, "the appended one")["id"]], "the appended message, and no other box: not one of the eleven stored events, not a receipt")
+        index = a2a._VerifiedIndex()
+        entry = index.entry(cid)
+        index.close()
+        self.assertFalse(entry["pending"])
+        self.assertEqual({event["id"] for event in entry["events"]}, {event["id"] for event in self.ls.events if event.get("correlation_id") == cid}, "every row of the chat, the appended message and its receipt included")
+        self.agree()
+
+    def test_an_appended_message_from_another_host_is_judged_by_its_host(self):
+        SealedBodyTest.two_hosts(self)
+        cid = self.alice_opens("far", "over the wire")
+        a2a._indexed_ledger("alice", observe=False)
+        with self.state_b, self.host_b:
+            self.run_cli("far", "reply", cid, "appended on hostB")
+        with mock.patch.object(a2a, "verified_chats", side_effect=AssertionError("the chat was folded whole")):
+            self.assertEqual(self.indexed_texts("alice", cid), ["over the wire", "appended on hostB"])
+        self.agree()
+
+    def test_an_appended_row_the_fold_refuses_folds_the_chat_whole(self):
+        cid = self.alice_opens("bob", "one")
+        a2a._indexed_ledger("alice", observe=False)
+        with self.as_agent("mallory"):
+            self.append_chat("mallory", "chat.message", cid, body="forged", legacy=False)
+        self.run_cli("bob", "reply", cid, "after the forgery")
+        self.step = "a forged row, then a member's message"
+        self.assertEqual(self.indexed_texts("alice", cid), ["one", "after the forgery"])
+        self.agree()
+        index = a2a._VerifiedIndex()
+        self.assertTrue(index.entry(cid)["pending"], "the chat stays one the fold watches")
+        index.close()
+
+    def test_a_copy_of_a_folded_box_folds_the_chat_whole(self):
+        cid = self.alice_opens("bob", "one")
+        self.run_cli("bob", "reply", cid, "the original")
+        a2a._indexed_ledger("alice", observe=False)
+        event = self.row("chat.message", cid, "the original")
+        self.ls._append({key: value for key, value in event.items() if key not in ("id", "seq")})
+        self.forget_mirrors()
+        self.step = "the same box again under another relay id"
+        with mock.patch.object(a2a, "verified_chats", wraps=a2a.verified_chats) as folds:
+            self.assertEqual(self.indexed_texts("alice", cid), ["one", "the original"])
+        self.assertEqual([call.args[0] for call in folds.call_args_list], [cid])
+        self.agree()
+
+    def test_two_copies_of_one_message_appended_together_fold_the_chat_whole(self):
+        cid = self.alice_opens("bob", "one")
+        a2a._indexed_ledger("alice", observe=False)
+        self.run_cli("bob", "reply", cid, "the original")
+        event = self.row("chat.message", cid, "the original")
+        self.ls._append({key: value for key, value in event.items() if key not in ("id", "seq")})
+        self.forget_mirrors()
+        self.step = "a message and a copy of it, replicated together after the stored tip"
+        self.assertEqual(self.indexed_texts("alice", cid), ["one", "the original"])
+        self.agree()
+
+    def test_an_inert_stored_message_stays_inert_when_a_reply_is_appended(self):
+        cid = self.alice_opens("bob", "one")
+        with self.as_agent("alice"):
+            hosts = a2a.require_pinned_hosts(["bob"], binding=a2a.chat_binding(cid))
+            body, enc = a2a.seal_body("   ", "chat.message", cid, "bob", hosts, {"lifecycle": "hosted"})
+            a2a.append("chat.message", a2a.ROOM_CHAT, to="bob", correlation_id=cid, body=body, status="open", metadata={"host": "hostA", "lifecycle": "hosted", "enc": enc})
+        a2a._indexed_ledger("alice", observe=False)
+        self.run_cli("bob", "reply", cid, "a real one")
+        self.step = "a message of nothing is stored, then a member replies"
+        with mock.patch.object(a2a, "verified_chats", side_effect=AssertionError("the chat was folded whole")):
+            self.assertEqual(self.indexed_texts("alice", cid), ["one", "a real one"], "a message of nothing is no row, with a reply appended or without")
+        self.agree()
+        index = a2a._VerifiedIndex()
+        self.assertEqual(index.entry(cid)["state"]["messages"], 1, "the real one only: nothing is not a message")
+        index.close()
+
+    def contaminate_v7(self, cid: str, event: dict, event_id: str) -> None:
+        index = a2a._VerifiedIndex()
+        entry = index.entry(cid)
+        entry["events"].append(dict(event, id=event_id))
+        entry["state"]["accepted"].append(event_id)
+        entry["state"]["messages"] += 1
+        with index.db:
+            index.db.execute("UPDATE chats SET document = ? WHERE id = ?", (json.dumps(entry, default=a2a._json_default), cid))
+            index.set_meta("version", 7)
+        index.close()
+
+    def test_v7_duplicate_tail_is_retired(self):
+        cid = self.alice_opens("bob", "one")
+        a2a._indexed_ledger("alice", observe=False)
+        self.run_cli("bob", "reply", cid, "the original")
+        a2a._indexed_ledger("alice", observe=False)
+        event = self.row("chat.message", cid, "the original")
+        self.contaminate_v7(cid, event, "evt_contaminated_copy")
+        self.assertEqual(self.indexed_texts("alice", cid), ["one", "the original"])
+        self.agree()
+
+    def test_v7_inert_row_is_retired(self):
+        cid = self.alice_opens("bob", "one")
+        with self.as_agent("alice"):
+            hosts = a2a.require_pinned_hosts(["bob"], binding=a2a.chat_binding(cid))
+            body, enc = a2a.seal_body("   ", "chat.message", cid, "bob", hosts, {"lifecycle": "hosted"})
+            a2a.append("chat.message", a2a.ROOM_CHAT, to="bob", correlation_id=cid, body=body, status="open", metadata={"host": "hostA", "lifecycle": "hosted", "enc": enc})
+        a2a._indexed_ledger("alice", observe=False)
+        self.run_cli("bob", "reply", cid, "a real one")
+        a2a._indexed_ledger("alice", observe=False)
+        event = self.row("chat.message", cid, "   ")
+        self.contaminate_v7(cid, event, event["id"])
+        self.assertEqual(self.indexed_texts("alice", cid), ["one", "a real one"])
+        self.agree()
+
+    def test_v7_misordered_rows_are_retired(self):
+        cid = self.alice_opens("bob", "invitation")
+        invitation = a2a.open_inner(self.row("chat.invite", cid, "invitation"))[0]["eid"]
+        base = time.time() + 10
+        first = self.sealed_at(cid, "written first, later", base + 300, [invitation])
+        self.sealed_at(cid, "written second, earlier, waiting on the first", base + 100, [first])
+        a2a._indexed_ledger("alice", observe=False)
+        self.sealed_at(cid, "appended, after the invitation only", base + 400, [invitation])
+        plain = ["invitation", "written first, later", "appended, after the invitation only", "written second, earlier, waiting on the first"]
+        self.assertEqual(self.indexed_texts("alice", cid), plain)
+        rows = {event["id"]: n for n, event in enumerate(self.ls.events)}
+        index = a2a._VerifiedIndex()
+        entry = index.entry(cid)
+        fold_order = [event["at"] for event in entry["events"]]
+        self.assertEqual(fold_order[1:], [base + 300, base + 400, base + 100], "the stored projection is in fold order before it is contaminated")
+        entry["events"].sort(key=lambda event: rows[event["id"]])
+        self.assertEqual([event["at"] for event in entry["events"][1:]], [base + 300, base + 100, base + 400], "relay-row order is not fold order here")
+        with index.db:
+            index.db.execute("UPDATE chats SET document = ? WHERE id = ?", (json.dumps(entry, default=a2a._json_default), cid))
+            index.set_meta("version", 7)
+        index.close()
+        self.step = "a v7 projection persisted in relay-row order instead of fold order"
+        self.assertEqual(self.indexed_texts("alice", cid), plain, "the record is retired and hydrated in fold order")
+        self.agree()
+
+    def sealed_at(self, cid: str, text: str, at: float, after: list) -> str:
+        """A sealed message from alice whose box names its own moment and frontier."""
+        with self.as_agent("alice"):
+            hosts = a2a.require_pinned_hosts(["bob"], binding=a2a.chat_binding(cid))
+            _, enc = a2a.seal_body(text, "chat.message", cid, "bob", hosts, {"lifecycle": "hosted"})
+            mine = a2a.require_host_key()
+            inner = {"v": a2a.ENVELOPE_VERSION, "eid": enc["eid"], "chat": cid, "type": "chat.message", "from": "alice", "to": "bob", "text": text,
+                     "lifecycle": "hosted", "from_fp": enc["from"], "to_fp": enc["to"], "at": at, "after": after}
+            nacl = a2a._nacl()
+            box = nacl.public.Box(mine.box, nacl.public.PublicKey(bytes(mine.box.public_key)))
+            body = base64.b64encode(box.encrypt(json.dumps(inner, sort_keys=True).encode(), base64.b64decode(enc["nonce"])).ciphertext).decode()
+            a2a.append("chat.message", a2a.ROOM_CHAT, to="bob", correlation_id=cid, body=body, status="open", metadata={"host": "hostA", "lifecycle": "hosted", "enc": enc})
+        return enc["eid"]
+
+    def test_an_appended_event_the_fold_schedules_before_a_stored_one_folds_the_chat_whole(self):
+        cid = self.alice_opens("bob", "invitation")
+        invitation = a2a.open_inner(self.row("chat.invite", cid, "invitation"))[0]["eid"]
+        base = time.time() + 10
+        first = self.sealed_at(cid, "written first, later", base + 300, [invitation])
+        self.sealed_at(cid, "written second, earlier, waiting on the first", base + 100, [first])
+        a2a._indexed_ledger("alice", observe=False)
+        self.sealed_at(cid, "appended, after the invitation only", base + 400, [invitation])
+        self.step = "an appended event that the fold schedules before a stored one which waited"
+        self.assertEqual(self.indexed_texts("alice", cid), ["invitation", "written first, later", "appended, after the invitation only", "written second, earlier, waiting on the first"])
+        self.agree()
+
+    def test_a_box_naming_no_orderable_moment_folds_the_chat_whole(self):
+        cid = self.alice_opens("bob", "invitation")
+        invitation = a2a.open_inner(self.row("chat.invite", cid, "invitation"))[0]["eid"]
+        base = time.time() + 10
+        self.sealed_at(cid, "first", base + 10, [invitation])
+        self.sealed_at(cid, "second", base + 20, [invitation])
+        a2a._indexed_ledger("alice", observe=False)
+        self.sealed_at(cid, "no moment at all", float("nan"), [invitation])
+        self.sealed_at(cid, "third", base + 20, [invitation])
+        self.step = "an appended box that names no orderable moment"
+        with mock.patch.object(a2a, "verified_chats", wraps=a2a.verified_chats) as folds:
+            a2a._indexed_ledger("alice", observe=False)
+        self.assertTrue(folds.call_args_list, "a box without an orderable moment is never appended to a stored projection")
+        self.agree()
+        self.sealed_at(cid, "fourth", base + 30, [invitation])
+        self.step = "then another message, with the orderless box now stored"
+        with mock.patch.object(a2a, "verified_chats", wraps=a2a.verified_chats) as folds:
+            a2a._indexed_ledger("alice", observe=False)
+        self.assertTrue(folds.call_args_list, "a projection holding a box without an orderable moment is never appended to")
+        self.agree()
+
+    def test_a_box_naming_an_enormous_moment_is_ordered_like_the_plain_fold(self):
+        cid = self.alice_opens("bob", "invitation")
+        invitation = a2a.open_inner(self.row("chat.invite", cid, "invitation"))[0]["eid"]
+        self.sealed_at(cid, "first", time.time() + 10, [invitation])
+        a2a._indexed_ledger("alice", observe=False)
+        self.sealed_at(cid, "far ahead", 10 ** 400, [invitation])
+        self.step = "an appended box naming a moment no float can hold"
+        with mock.patch.object(a2a, "verified_chats", side_effect=AssertionError("the chat was folded whole")):
+            self.assertEqual(self.indexed_texts("alice", cid), ["invitation", "first", "far ahead"])
+        self.agree()
+        self.sealed_at(cid, "an ordinary one afterwards", time.time() + 20, [invitation])
+        self.step = "then an ordinary message, with that box now stored"
+        self.agree()
+
+    def test_a_lifecycle_row_folds_its_chat_alone(self):
+        self.online("carol")
+        first = self.alice_opens("bob", "first")
+        a2a._indexed_ledger("alice", observe=False)
+        self.run_cli("alice", "add", first, "carol")
+        with mock.patch.object(a2a, "verified_chats", wraps=a2a.verified_chats) as folds:
+            a2a._indexed_ledger("alice", observe=False)
+        self.assertEqual([call.args[0] for call in folds.call_args_list], [first], "a lifecycle row folds its own chat, once and alone")
+        self.agree()
+
+
 class Presentation(unittest.TestCase):
     def setUp(self):
         patch = mock.patch.dict(os.environ, {"COLUMNS": "80", "A2A_NO_COURIER": "1"})
@@ -8432,7 +10197,7 @@ class Presentation(unittest.TestCase):
             env = {"PATH": os.defpath, "HOME": root, "A2A_STATE_DIR": root + "/state", "A2A_MCP_URL": "http://127.0.0.1:1/mcp"}
             result = subprocess.run([sys.executable, a2a.__file__, "--version"], env=env, capture_output=True, text=True, timeout=5)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(result.stdout, "a2a 0.2.9\n")
+            self.assertEqual(result.stdout, "a2a 0.2.10\n")
             self.assertEqual(result.stderr, "")
             self.assertEqual(list(Path(root).iterdir()), [])
 

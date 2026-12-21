@@ -98,7 +98,7 @@ def reset_folds() -> None:
     a2a._FIRST_SEEN_UNVERIFIED = None
 
 
-def seed(ls, presence: int, chats: int, chat_events: int) -> None:
+def seed(ls, presence: int, chats: int, chat_events: int, sessions: bool = False) -> None:
     """Well-formed events written straight to the store: seeding measures
     nothing, so it skips sealing; fold cost is what the read path pays."""
     n = 0
@@ -120,7 +120,10 @@ def seed(ls, presence: int, chats: int, chat_events: int) -> None:
         return e
 
     for i in range(presence):
-        ev(from_agent=f"agent-{i % 97:04d}", metadata={"handle": f"agent-{i % 97:04d}", "host": "hostA", "harness": "claude"})
+        metadata = {"handle": f"agent-{i % 97:04d}", "host": "hostA", "harness": "claude"}
+        if sessions:
+            metadata["deck_session"] = f"session-{i:06d}"
+        ev(from_agent=f"agent-{i % 97:04d}", metadata=metadata)
     for c in range(chats):
         cid = f"chat-bench-{c:04d}"
         ev(type="chat.invite", room="chat", from_agent="claude-0001", correlation_id=cid,
@@ -131,10 +134,13 @@ def seed(ls, presence: int, chats: int, chat_events: int) -> None:
 
 
 def measure(ls, fn) -> tuple[float, int]:
+    """What a command pays: whole-room listings go through the on-disk
+    mirror for a command's whole run, so a measured read does too."""
     before = len(ls.listings)
     reset_folds()
     start = time.perf_counter()
-    fn()
+    with a2a.mirrored_reads():
+        fn()
     wall = time.perf_counter() - start
     return wall, len(ls.listings) - before
 
@@ -148,7 +154,8 @@ def scenario_folds(n: int) -> None:
         record(f"presence-cold@{n}", total, wall, pages, WALL_BUDGETS[n], pages_budget(n))
         before = len(ls.listings)
         start = time.perf_counter()
-        a2a.handle_for_session("74300000-2222", "claude")
+        with a2a.mirrored_reads():
+            a2a.handle_for_session("74300000-2222", "claude")
         record(f"presence-warm@{n}", total, time.perf_counter() - start,
                len(ls.listings) - before, WALL_BUDGETS[n], 40)
         expected_chats = n // 40
@@ -161,6 +168,21 @@ def scenario_folds(n: int) -> None:
         record(f"ledger-cold@{n}", total, wall, pages, WALL_BUDGETS[n], pages_budget(n) + 2 * expected_chats)
         wall, pages = measure(ls, lambda: assert_chat_count(a2a.ledger_index()))
         record(f"index@{n}", total, wall, pages, WALL_BUDGETS[n], pages_budget(n))
+
+
+def scenario_harness_index(n: int) -> None:
+    with bench_relay() as ls:
+        chat_events_each = 8
+        seed(ls, presence=n, chats=max(n // 40, 1), chat_events=chat_events_each, sessions=True)
+        total = n + (n // 40) * (1 + chat_events_each)
+
+        def assert_session_count(exported):
+            sessions = exported["sessions_by_harness"]
+            assert len(sessions) == n, f"expected {n} exported sessions, got {len(sessions)}"
+            assert all(set(handles) == set(a2a.HARNESS_COMMS.values()) for handles in sessions.values())
+
+        wall, pages = measure(ls, lambda: assert_session_count(a2a.ledger_index(by_harness=True)))
+        record(f"index-by-harness@{n}", total, wall, pages, WALL_BUDGETS[n], pages_budget(n))
 
 
 def scenario_relay_profiles(n: int = 1_000) -> None:
@@ -194,7 +216,7 @@ def scenario_courier_idle() -> None:
         before_appends = sum(1 for e in ls.events if e["type"].startswith("courier."))
         before = len(ls.listings)
         start = time.perf_counter()
-        with mock.patch.object(a2a, "deliver", return_value="none"):
+        with mock.patch.object(a2a, "deliver", return_value="none"), a2a.mirrored_reads():
             a2a.courier_once(state, "hostA", verbose=False)
         appends = sum(1 for e in ls.events if e["type"].startswith("courier.")) - before_appends
         record("courier-idle-scan", len(ls.events), time.perf_counter() - start,
@@ -260,6 +282,7 @@ def main() -> int:
     sizes = [1_000] if QUICK else [1_000, 5_000, 20_000]
     for n in sizes:
         scenario_folds(n)
+        scenario_harness_index(n)
     if not QUICK:
         scenario_relay_profiles()
         scenario_courier_idle()
