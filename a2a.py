@@ -21,7 +21,7 @@ chat membership still determines who can read and reply.
 
 from __future__ import annotations
 
-A2A_VERSION = "0.2.10"
+A2A_VERSION = "0.2.11"
 
 import argparse
 import base64
@@ -390,6 +390,7 @@ def snapshot_events() -> None:
     _EVENTS_SNAPSHOT = {}
     _VERIFIED_CHATS_SNAPSHOT = {}
     _PRESENCE_STATE_MEMO.update(derived=None, at=0.0)
+    _PRESENCE_SCOPED_SNAPSHOT.clear()
 
 
 def release_events() -> None:
@@ -398,6 +399,7 @@ def release_events() -> None:
     _EVENTS_SNAPSHOT = None
     _VERIFIED_CHATS_SNAPSHOT = None
     _PRESENCE_STATE_MEMO.update(derived=None, at=0.0)
+    _PRESENCE_SCOPED_SNAPSHOT.clear()
 
 
 _WINDOW_REFUSED = False
@@ -802,11 +804,15 @@ def _derive_newer(map_, key, value, rank) -> None:
         map_[key] = (value, rank)
 
 
-def _judge_rows(maps: dict) -> list[tuple[int, dict]]:
+def _judge_rows(maps: dict, trusted: bool = False) -> list[tuple[int, dict]]:
     """All retained rows in relay order with their verdicts set: True, False,
     or None when no verifiable key for the host exists here yet. A False
     verdict is not permanent — pins are added over time and a host may hold
-    several — so only True rows are ever pruning candidates."""
+    several — so only True rows are ever pruning candidates.
+
+    `trusted` says the stored verdicts were judged under the keys and pins
+    this process would judge with now. A True verdict is final under them,
+    so only the other rows are judged again; otherwise every row is."""
     keys_of: dict[str, list[bytes]] = {}
     ordered: list[tuple[int, dict]] = []
     for host, scans in maps["scans"].items():
@@ -817,17 +823,19 @@ def _judge_rows(maps: dict) -> list[tuple[int, dict]]:
             ordered.append((row["seq"], row))
     ordered.sort(key=lambda item: item[0])
     for _seq, row in ordered:
+        if trusted and row.get("verdict") is True:
+            continue
         row["verdict"] = _judge_row(row, keys_of)
     return ordered
 
 
-def _derive_presence(maps: dict) -> dict:
+def _derive_presence(maps: dict, trusted: bool = False) -> dict:
     """Placement from the retained rows under the keys that exist now, in
     relay order — the same result as folding the whole room at this
     moment."""
     out = {"hosts": {}, "auth": {}, "projects": {}, "sessions": {},
            "names": {}, "harness": {}, "session_handle": {}, "session_harness_handle": {}}
-    ordered = _judge_rows(maps)
+    ordered = _judge_rows(maps, trusted)
 
     def remember_project(handle: str, host: str, at: float, metadata: dict) -> None:
         if out["auth"].get(handle, ("", 0))[0] != host:
@@ -898,8 +906,10 @@ def _prune_retention(maps: dict, ordered: list[tuple[int, dict]]) -> None:
     A row whose verdict is not True keeps its whole body: no verifiable key
     for its host exists here yet, or it failed against the keys that do,
     and pins are added over time — a host may hold several — so its
-    verdict can still change either way. A True row is kept only where it
-    wins some exported map's fold, and each map ranks its own way:
+    verdict can still change either way. A row without a signature is the
+    exception: nothing can vouch for it later, so its False is as final as
+    a True. A settled row is kept only where it wins some exported map's
+    fold, and each map ranks its own way:
 
     - claims (hosts) and session naming: the newest row of any verdict by
       relay sequence, per handle and per session value;
@@ -1056,12 +1066,45 @@ def _prune_retention(maps: dict, ordered: list[tuple[int, dict]]) -> None:
         for (_host, _handle), row in table.items():
             win_scan(row["host"], row)
 
+    def settled(row: dict) -> bool:
+        # A True row, or one with no signature to judge: `_judge_row`
+        # answers False for that before it asks any key, so no pin added
+        # later can change its verdict. Both are kept only where they win.
+        verdict = row.get("verdict")
+        return verdict is True or (verdict is False and not row.get("signed_shape"))
+
     for handle, rows in maps["rows"].items():
         keep = rows_keep.get(handle, set())
-        maps["rows"][handle] = {s: row for s, row in rows.items() if row.get("verdict") is not True or s in keep}
+        maps["rows"][handle] = {s: row for s, row in rows.items() if not settled(row) or s in keep}
     for host, scans in maps["scans"].items():
         keep = scans_keep.get(host, set())
-        maps["scans"][host] = {s: row for s, row in scans.items() if row.get("verdict") is not True or s in keep}
+        maps["scans"][host] = {s: row for s, row in scans.items() if not settled(row) or s in keep}
+
+
+def _retained_rows(maps: dict) -> int:
+    return sum(len(rows) for rows in maps["rows"].values()) + sum(len(scans) for scans in maps["scans"].values())
+
+
+# Stored verdicts are trusted only under the state they were judged in.
+# The number rises when judging itself changes. The local inputs a verdict
+# depends on are the pin file, this host's key, and the host's own name: a
+# row naming this host is judged with the local key and no pin, the same
+# row naming another host only through a pin, so a renamed host must judge
+# again. A key announced on the relay is a row, judged when it arrives.
+_PRESENCE_JUDGE_VERSION = 1
+
+
+def _key_file_stamp(path: Path) -> list | None:
+    """A list, so the stamp equals its own JSON round trip."""
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    return [info.st_mtime_ns, info.st_size]
+
+
+def _judge_stamp() -> list:
+    return [_PRESENCE_JUDGE_VERSION, socket.gethostname(), _key_file_stamp(_key_path(TRUST_NAME)), _key_file_stamp(host_key_path())]
 
 
 def _presence_state_refresh() -> dict:
@@ -1074,6 +1117,8 @@ def _presence_state_refresh() -> dict:
     path = _state_path("presence-state.json")
     doc = _presence_state_read(path)
     maps: dict | None = None
+    stamp = _judge_stamp()
+    trusted = doc is not None and doc.get("judged") == stamp
     if doc is not None:
         maps, tip = doc["maps"], doc.get("tip") or {}
         if isinstance(tip.get("id"), str) and tip["id"]:
@@ -1082,26 +1127,42 @@ def _presence_state_refresh() -> dict:
                 if not delta:
                     # Recheck trust even at the same tip. There are no new
                     # rows to union with concurrent writers.
-                    derived = _derive_presence(maps)
+                    retained = _retained_rows(maps)
+                    derived = _derive_presence(maps, trusted)
+                    if not trusted or _retained_rows(maps) != retained or (doc.get("source_checkpoint") is None and _checkpoint_many(
+                            [_checkpoint_scope(ROOM_PRESENCE, tip.get("id"))]) is not None):
+                        # Every row was just judged under a trust state the
+                        # file does not name, or an older retention left
+                        # settled rows on disk: either way every command
+                        # would pay again. Write the state once.
+                        derived = _presence_state_store(
+                            path, maps, tip, judged=stamp, source_digest=doc.get("source_digest"),
+                            source_checkpoints=doc.get("source_checkpoints"), source_count=doc.get("source_count", 0)) or derived
                     _PRESENCE_STATE_MEMO.update(derived=derived, at=time.perf_counter())
                     return derived
                 _fold_presence(maps, _presence_triples(delta, verify=False))
                 maps["tip"] = {"id": delta[-1]["id"], "seq": delta[-1].get("seq")}
             except LogstreamError as exc:
                 if not _cursor_refused(exc):
-                    raise  # downtime is not a reset: propagate, keep the state
-                maps = None  # the relay refused this tip: rebuild whole
+                    raise
+                maps = None
         else:
             maps = None
     if maps is None:
         maps = {"rows": {}, "scans": {}}
-        triples = _presence_triples(_paged_events(dict(base)), verify=False)
+        events = _paged_events(dict(base))
+        source_digest, source_checkpoints, source_count = _indexed_advance(events)
+        triples = _presence_triples(events, verify=False)
         _fold_presence(maps, triples)
-        tip = {"id": triples[-1][0]["id"], "seq": triples[-1][0].get("seq")} if triples else {}
-        derived = _presence_state_store(path, maps, tip, replace=True)
+        tip = {"id": events[-1]["id"], "seq": events[-1].get("seq")} if events else {}
+        derived = _presence_state_store(path, maps, tip, replace=True, source_digest=source_digest,
+                                        source_checkpoints=source_checkpoints, source_count=source_count)
         _PRESENCE_STATE_MEMO.update(derived=derived, at=time.perf_counter())
         return derived
-    derived = _presence_state_store(path, maps, maps.get("tip") or tip)
+    source_digest, source_checkpoints, source_count = _indexed_advance(
+        delta, doc.get("source_digest"), doc.get("source_count", 0), doc.get("source_checkpoints"))
+    derived = _presence_state_store(path, maps, maps.get("tip") or tip, judged=stamp if trusted else None,
+                                    source_digest=source_digest, source_checkpoints=source_checkpoints, source_count=source_count)
     _PRESENCE_STATE_MEMO.update(derived=derived, at=time.perf_counter())
     return derived
 
@@ -1115,40 +1176,72 @@ def _presence_state_read(path) -> dict | None:
         return None
     if set(doc["maps"]) - {"rows", "scans"} or not {"rows", "scans"} <= set(doc["maps"]):
         return None
-    if doc.get("schema") != 3:
+    if doc.get("schema") != 5:
         return None  # an older retention format: rebuild whole
+    if not isinstance(doc.get("tip"), dict) or not isinstance(doc.get("source_digest"), str) \
+            or not isinstance(doc.get("source_checkpoints"), list) or not isinstance(doc.get("source_count"), int) \
+            or (doc.get("source_checkpoint") is not None and not isinstance(doc.get("source_checkpoint"), dict)):
+        return None
     return doc
 
 
-def _presence_state_store(path, maps: dict, tip: dict, replace: bool = False) -> dict:
+def _presence_state_store(path, maps: dict, tip: dict, replace: bool = False, judged: list | None = None,
+                          source_digest: str | None = None, source_checkpoints: list[dict] | None = None,
+                          source_count: int = 0) -> dict:
     """Persist the state under the lock. Concurrent writers union first —
     rows are immutable and keyed by relay sequence — and the union is then
     judged and pruned before it is written, so the disk state stays bounded
     however many writers race. Return the placement computed while pruning
-    the union so verification runs once per refresh."""
+    the union so verification runs once per refresh.
+
+    A True verdict is judged again only when the trust state it was judged
+    in is not the current one. The file names that state, and `judged`
+    names it for the caller's rows: under the current one, a stored or a
+    caller's True verdict stands and only the other rows are judged."""
     lock_path = path.with_suffix(".lock")
     merged = derived = None
     try:
         with open(lock_path, "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             try:
+                stamp = _judge_stamp()  # taken under the lock, and the one written
                 doc = None if replace else _presence_state_read(path)
+                settled = doc is not None and doc.get("judged") == stamp
+                caller = judged is not None and judged == stamp
                 if doc is not None:
                     merged = doc["maps"]
+                    if not settled:
+                        for section in ("rows", "scans"):
+                            for entries in merged[section].values():
+                                for row in entries.values():
+                                    row.pop("verdict", None)  # judged under another trust state
                     for section in ("rows", "scans"):
                         for key, entries in maps.get(section, {}).items():
                             target = merged[section].setdefault(key, {})
                             for seq, row in entries.items():
-                                target.setdefault(seq, row)
+                                if caller:
+                                    target[seq] = row  # the caller judged it under the current state
+                                elif seq not in target:
+                                    # The caller's verdict was judged under some other
+                                    # state, or by nobody this process can vouch for.
+                                    target[seq] = {k: v for k, v in row.items() if k != "verdict"}
                     stored = doc.get("tip") or {}
                     if isinstance(stored.get("seq"), int) and isinstance(tip.get("seq"), int) and stored["seq"] > tip["seq"]:
                         tip = stored
+                        source_digest = doc.get("source_digest")
+                        source_checkpoints = doc.get("source_checkpoints")
+                        source_count = doc.get("source_count", 0)
                 else:
                     merged = {k: v for k, v in maps.items() if k != "tip"}
-                derived = _derive_presence(merged)
+                derived = _derive_presence(merged, settled or caller)
                 persisted = {k: v for k, v in merged.items() if k != "tip"}
+                source_checkpoint = doc.get("source_checkpoint") if doc is not None and (doc.get("tip") or {}) == tip else None
+                if source_checkpoint is None:
+                    source_checkpoint = _build_checkpoint(ROOM_PRESENCE, tip.get("id"), source_digest)
                 temporary = path.with_suffix(".tmp")
-                temporary.write_text(json.dumps({"url": MCP_URL, "schema": 3, "tip": tip, "maps": persisted}))
+                temporary.write_text(json.dumps({"url": MCP_URL, "schema": 5, "judged": stamp, "tip": tip, "maps": persisted,
+                                                 "source_digest": source_digest, "source_checkpoints": source_checkpoints or [],
+                                                 "source_count": source_count, "source_checkpoint": source_checkpoint}))
                 temporary.chmod(0o600)
                 temporary.replace(path)
             finally:
@@ -1156,6 +1249,12 @@ def _presence_state_store(path, maps: dict, tip: dict, replace: bool = False) ->
     except OSError:
         pass  # the state is an accelerator; placement never fails over it
     return derived if derived is not None else _derive_presence(merged if merged is not None else maps)
+
+
+def relay_tip() -> str | None:
+    """The newest row of the stream, any room: one row, read without a fold."""
+    rows = _rpc("mempalace_event_list", {"stream": STREAM, "limit": 1}).get("events") or []
+    return rows[0]["id"] if rows else None
 
 
 def wait_events(timeout_ms: int, **filters) -> list[dict]:
@@ -1272,13 +1371,13 @@ def ack_vouched(a: dict, handle_host: dict[str, str] | None = None) -> bool:
         recipient = payload.get("recipient")
         if not isinstance(recipient, str) or not recipient:
             return False
-        placed = (handle_host or {}).get(recipient) or authenticated_hosts().get(recipient)
+        placed = (handle_host or {}).get(recipient) or authenticated_hosts(handles={recipient}).get(recipient)
         if placed != host:
             return False
     elif writer == me():
         host = socket.gethostname()
     else:
-        host = (handle_host or {}).get(writer) or authenticated_hosts().get(writer)
+        host = (handle_host or {}).get(writer) or authenticated_hosts(handles={writer}).get(writer)
     if not host or payload.get("host") != host:
         return False
     fields = {"kind": "event.ack", "ack_of": metadata_of(a).get("ack_of"), "from": writer, "status": a.get("status"), "host": host, "recipient": payload.get("recipient"), "note": payload.get("note"), "scope": payload.get("scope")}
@@ -2346,6 +2445,87 @@ def _refresh_hosts(max_age_s: float) -> None:
                         project_names=dict(derived["names"]))
 
 
+_PRESENCE_SCOPED_SNAPSHOT: dict = {}
+
+
+def _chat_presence_handles(events: list[dict]) -> set[str]:
+    handles = set()
+    for event in events:
+        if event.get("type") not in CHAT_TYPES:
+            continue
+        writer = event.get("from_agent")
+        if isinstance(writer, str) and writer:
+            handles.add(writer)
+        meta = metadata_of(event)
+        for key in ("member", "to_agent"):
+            value = meta.get(key) if key == "member" else event.get("to_agent")
+            if isinstance(value, str) and value and value != "*" and value != event.get("correlation_id"):
+                handles.add(value)
+        members = meta.get("members")
+        if isinstance(members, list):
+            handles.update(member for member in members if isinstance(member, str) and member and member != "*")
+    return handles
+
+
+def _presence_scoped(handles: set[str]) -> dict:
+    """Presence evidence for named participants only, plus every courier scan."""
+    if not handles:
+        return _derive_presence({"rows": {}, "scans": {}})
+    identity = json.dumps([MCP_URL, STREAM, sorted(handles)], separators=(",", ":"))
+    path = _state_path(f"presence-scoped-{hashlib.sha256(identity.encode()).hexdigest()[:40]}.json")
+    if _EVENTS_SNAPSHOT is not None and path in _PRESENCE_SCOPED_SNAPSHOT:
+        return _PRESENCE_SCOPED_SNAPSHOT[path]
+
+    def read(**filters):
+        filters.setdefault("stream", STREAM)
+        filters["limit"] = PAGE
+        return _paged_events(filters)
+
+    events = []
+    for handle in sorted(handles):
+        try:
+            rows = read(room=ROOM_PRESENCE, writer=handle)
+        except LogstreamError as exc:
+            if exc.code != -32602 or "writer" not in str(exc):
+                raise
+            events = read(room=ROOM_PRESENCE)
+            break
+        events.extend(event for event in rows if event.get("from_agent") == handle)
+    else:
+        events.extend(read(room=ROOM_PRESENCE, type="courier.scan"))
+    relevant = [event for event in events if event.get("from_agent") in handles or event.get("type") == "courier.scan"]
+    unique = {event["id"]: event for event in relevant}
+    ordered = sorted(unique.values(), key=lambda event: event.get("seq") or 0)
+    digest = hashlib.sha256(json.dumps(ordered, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    local_epoch = _verification_epoch()
+    local_epoch.pop(CHAT_HOSTS_NAME, None)
+    epoch_data = {"local": local_epoch}
+    if any(metadata_of(event).get("host") != socket.gethostname() for event in ordered):
+        epoch_data["announced"] = announced_keys()
+    epoch = json.dumps(epoch_data, sort_keys=True)
+    try:
+        doc = json.loads(path.read_text())
+    except (OSError, ValueError):
+        doc = None
+    if isinstance(doc, dict) and doc.get("identity") == identity and doc.get("epoch") == epoch and doc.get("digest") == digest and isinstance(doc.get("auth"), dict) and isinstance(doc.get("harness"), dict):
+        derived = _derive_presence({"rows": {}, "scans": {}})
+        derived.update(auth={handle: tuple(value) for handle, value in doc["auth"].items()}, harness=doc["harness"])
+        _PRESENCE_SCOPED_SNAPSHOT[path] = derived
+        return derived
+    maps = {"rows": {}, "scans": {}}
+    _fold_presence(maps, _presence_triples(ordered, verify=False))
+    derived = _derive_presence(maps)
+    try:
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps({"identity": identity, "epoch": epoch, "digest": digest, "auth": derived["auth"], "harness": derived["harness"]}))
+        temporary.chmod(0o600)
+        temporary.replace(path)
+    except OSError:
+        pass
+    _PRESENCE_SCOPED_SNAPSHOT[path] = derived
+    return derived
+
+
 def last_known_hosts(max_age_s: float = 2.0) -> dict[str, str]:
     """handle -> the host its newest presence event claims, of any state,
     however old. A claim: anyone with relay access writes presence. It
@@ -2354,7 +2534,7 @@ def last_known_hosts(max_age_s: float = 2.0) -> dict[str, str]:
     return _HOSTS_CACHE["hosts"]
 
 
-def authenticated_hosts(max_age_s: float = 2.0) -> dict[str, str]:
+def authenticated_hosts(max_age_s: float = 2.0, handles: set[str] | None = None) -> dict[str, str]:
     """handle -> the host whose own key first vouched for it: presence
     signed by this host's key, or by a key pinned here for the host it
     names. The first host to vouch for a handle keeps it, so a pinned host
@@ -2362,6 +2542,9 @@ def authenticated_hosts(max_age_s: float = 2.0) -> dict[str, str]:
     handle chosen on two hosts belongs to the one that announced first,
     and the other renames. Going offline does not forget where an agent
     lives; a peer no pinned host has vouched for has no host here."""
+    if handles is not None and not _state_path("presence-state.json").exists():
+        derived = _presence_scoped(handles)
+        return {handle: host for handle, (host, _seq) in derived["auth"].items()}
     _refresh_hosts(max_age_s)
     return _HOSTS_CACHE["auth"]
 
@@ -2758,7 +2941,8 @@ UNREADABLE_LIMIT = 20
 REASON_CHARS = 160
 
 
-def _fold_unreadable(verified: list[dict], events: list[dict], chats: dict[str, dict] | None, observe: bool = True) -> list[tuple[str, dict]]:
+def _fold_unreadable(verified: list[dict], events: list[dict], chats: dict[str, dict] | None, observe: bool = True,
+                     scope_verified=None) -> list[tuple[str, dict]]:
     accepted = {e["id"] for e in verified}
     scopes = scope_index(verified)
     out = []
@@ -2779,7 +2963,7 @@ def _fold_unreadable(verified: list[dict], events: list[dict], chats: dict[str, 
                 continue
         inner, why, sender_host, _ = open_inner(e)
         if why is None:
-            if scope_key(scope_of(e)) in scopes:
+            if scope_verified(e) if scope_verified is not None else scope_key(scope_of(e)) in scopes:
                 # A copy of a folded box is the event it claims to be only
                 # once the box itself verifies: the scope fields come from
                 # the relay row, so a damaged or edited copy that still
@@ -2830,9 +3014,10 @@ def _unreadable_events(chat_id: str | None, chats: dict[str, dict] | None, since
     return [u for _, u in out[-UNREADABLE_LIMIT:]]
 
 
-def _unreadable_events_by_chat(chats: dict[str, dict], verified: list[dict], events: list[dict], observe: bool = True) -> dict[str, list[dict]]:
+def _unreadable_events_by_chat(chats: dict[str, dict], verified: list[dict], events: list[dict], observe: bool = True,
+                               scope_verified=None) -> dict[str, list[dict]]:
     out: dict[str, list[dict]] = {}
-    for cid, unreadable in _fold_unreadable(verified, events, chats, observe):
+    for cid, unreadable in _fold_unreadable(verified, events, chats, observe, scope_verified):
         out.setdefault(cid, []).append(unreadable)
     return {cid: items[-UNREADABLE_LIMIT:] for cid, items in out.items()}
 
@@ -2927,7 +3112,7 @@ def verified_chats(chat_id: str | None = None, events: list[dict] | None = None)
     chat_hosts: dict[str, set[str] | None] = {cid: set(h) for cid, h in recorded_chat_hosts().items() if not chat_id or cid == chat_id}
     handle_host: dict[str, dict[str, str]] = {}
     my_host = socket.gethostname()
-    vouched = authenticated_hosts()
+    vouched = authenticated_hosts(handles=_chat_presence_handles(events))
     candidates = []
     for e in events:
         if e["type"] not in CHAT_TYPES:
@@ -3765,26 +3950,32 @@ def _row_window(rows: list, recent: int, before: str | None, through: list[str])
     return start, end
 
 
-def _ledger_chat_document(handle: str, cid: str, st: dict, evs: list[dict], bindings: dict, known: dict, unreadable: list[str], page: dict | None = None) -> dict:
+def _ledger_row(event: dict, states: dict, content_free: bool, decode: bool = True) -> dict:
+    meta = metadata_of(event)
+    text, body_unreadable = ("", None) if content_free or not decode else ((event["text"], None) if "text" in event else open_body(event))
+    row = {
+        "id": event["id"], "tag": "a2a" + delivery_tag(event), "kind": ROW_KINDS[event["type"]],
+        "from": event["from_agent"], "member": meta.get("member") if event["type"] == "chat.join" else None,
+        "text": inert(text) if event["type"] in ("chat.invite", "chat.message", "chat.leave", "chat.decline") else "",
+        "at": event["created_at"], "to": {} if content_free else states.get(event["id"], {}),
+    }
+    if body_unreadable:
+        row["unreadable"] = body_unreadable
+    return row
+
+
+def _ledger_chat_document(handle: str, cid: str, st: dict, evs: list[dict], bindings: dict, known: dict, unreadable: list[str], page: dict | None = None,
+                          prepared_rows: list[dict] | None = None, prepared_states: dict | None = None) -> dict:
     content_free = bool(page and page.get("content_free"))
-    states = {} if content_free else delivery_states(evs, st["routes"], bindings)
-    history = [event for event in evs if event["id"] in st["accepted"]] if content_free and handle is None else visible_history(evs, st, handle)
-    visible = [event for event in history
-               if event["type"] in ROW_KINDS and ROW_KINDS[event["type"]] not in ("close-request", "forced", "accepted")]
-    window = _row_window(visible, page["recent"], page["before"], page["through"]) if page else (0, len(visible))
-    rows = []
-    for index, e in enumerate(visible):
-        meta = metadata_of(e)
-        text, body_unreadable = ("", None) if content_free or not window[0] <= index < window[1] else ((e["text"], None) if "text" in e else open_body(e))
-        row = {
-            "id": e["id"], "tag": "a2a" + delivery_tag(e), "kind": ROW_KINDS[e["type"]],
-            "from": e["from_agent"], "member": meta.get("member") if e["type"] == "chat.join" else None,
-            "text": inert(text) if e["type"] in ("chat.invite", "chat.message", "chat.leave", "chat.decline") else "",
-            "at": e["created_at"], "to": {} if content_free else states.get(e["id"], {}),
-        }
-        if body_unreadable:
-            row["unreadable"] = body_unreadable
-        rows.append(row)
+    states = prepared_states if prepared_states is not None else {} if content_free else delivery_states(evs, st["routes"], bindings)
+    if prepared_rows is not None:
+        rows = prepared_rows
+    else:
+        history = [event for event in evs if event["id"] in st["accepted"]] if content_free and handle is None else visible_history(evs, st, handle)
+        visible = [event for event in history
+                   if event["type"] in ROW_KINDS and ROW_KINDS[event["type"]] not in ("close-request", "forced", "accepted")]
+        window = _row_window(visible, page["recent"], page["before"], page["through"]) if page else (0, len(visible))
+        rows = [_ledger_row(e, states, content_free, window[0] <= index < window[1]) for index, e in enumerate(visible)]
     remaining = [m for m in st["members"] if m not in st["left"]]
     handshake = [{"member": m, "agreed": m in st["agreed"], "at": st["agreed_at"].get(m), "left": m in st["left"], "left_at": st["left_at"].get(m)} for m in st["members"]] if not st["hosted"] and st["state"] in ("closing", "closed") else []
     state = participation_state(st, handle)
@@ -3806,7 +3997,8 @@ def _ledger_chat_document(handle: str, cid: str, st: dict, evs: list[dict], bind
     }
 
 
-def ledger(handle: str, revision_inputs: dict | None = None, page: dict | None = None) -> dict:
+def ledger(handle: str, revision_inputs: dict | None = None, page: dict | None = None,
+           required: bool = False, generation: str | None = None) -> dict:
     """Every chat `handle` is or was a member of, folded for a reader.
 
     A reader folding its own ledger settles what it has observed under its
@@ -3816,9 +4008,9 @@ def ledger(handle: str, revision_inputs: dict | None = None, page: dict | None =
     """
     indexed = os.environ.get("A2A_VERIFIED_INDEX") == "1"
     if handle != me():
-        return _indexed_ledger(handle, observe=False, page=page, revision_inputs=revision_inputs) if indexed else _ledger(handle, observe=False, page=page)
+        return _indexed_ledger(handle, observe=False, page=page, revision_inputs=revision_inputs, required=required, generation=generation) if indexed else _ledger(handle, observe=False, page=page)
     with _observation_transition():
-        return _indexed_ledger(handle, page=page, revision_inputs=revision_inputs) if indexed else _ledger(handle, page=page)
+        return _indexed_ledger(handle, page=page, revision_inputs=revision_inputs, required=required, generation=generation) if indexed else _ledger(handle, page=page)
 
 
 def _ledger_parts(handle: str, observe: bool = True, room_events: list[dict] | None = None, page: dict | None = None) -> tuple[dict, dict, list[dict], dict, dict, list[dict]]:
@@ -3834,7 +4026,7 @@ def _ledger_parts(handle: str, observe: bool = True, room_events: list[dict] | N
     for a in room_events:
         if a["type"] == "event.ack":
             grouped.setdefault(a.get("correlation_id") or "", []).append(a)
-    known = presence_harnesses()
+    known = presence_harnesses(_chat_presence_handles(room_events))
     member_states = {}
     for cid, evs in grouped.items():
         if not cid:
@@ -3911,6 +4103,11 @@ def _agent_revision(handle: str, inputs: dict | None = None) -> str:
 
 
 def _paged_ledger(document: dict, revision: str, recent: int, chat_id: str | None, before: str | None, through: list[str]) -> dict:
+    if document.pop("_page_applied", False):
+        for chat in document["chats"]:
+            chat.pop("_row_count", None)
+            chat.pop("_last_row", None)
+        return {"agent": document["agent"], "agent_revision": revision, "chats": document["chats"]}
     selected = document["chats"]
     if chat_id is not None:
         selected = [chat for chat in selected if chat["id"] == chat_id]
@@ -3930,13 +4127,16 @@ def _paged_ledger(document: dict, revision: str, recent: int, chat_id: str | Non
     return {"agent": document["agent"], "agent_revision": revision, "chats": chats}
 
 
-def ledger_index(by_harness: bool = False) -> dict:
+def ledger_index(by_harness: bool = False, revision_inputs: dict | None = None,
+                 required: bool = False, generation: str | None = None) -> dict:
     """Every chat on the palace, content-free: id, state, members, and the
     id of the last row, so a console can mark which sessions are in a
     live chat without reading any body. sessions maps each Deck session
     presence names to its agent's effective handle, so the marker and the
     per-session ledger resolve a session's identity the same way."""
-    document = _indexed_ledger_index() if os.environ.get("A2A_VERIFIED_INDEX") == "1" else _plain_ledger_index()
+    if not _state_path("presence-state.json").exists():
+        _presence_state_refresh()
+    document = _indexed_ledger_index(revision_inputs, required, generation) if os.environ.get("A2A_VERIFIED_INDEX") == "1" else _plain_ledger_index()
     if by_harness:
         document["sessions_by_harness"] = session_harness_handles()
     return document
@@ -3960,9 +4160,9 @@ def _plain_ledger_index() -> dict:
     return {"chats": chats, "sessions": session_handles()}
 
 
-def _indexed_ledger_index() -> dict:
+def _indexed_ledger_index(revision_inputs: dict | None = None, required: bool = False, generation: str | None = None) -> dict:
     page = {"recent": 0, "chat_id": None, "before": None, "through": [], "content_free": True}
-    document = _indexed_ledger(None, observe=False, page=page)
+    document = _indexed_ledger(None, observe=False, page=page, revision_inputs=revision_inputs, required=required, generation=generation)
     chats = []
     for chat in document["chats"]:
         if not chat["members"]:
@@ -3971,7 +4171,7 @@ def _indexed_ledger_index() -> dict:
         chats.append({
             "id": chat["id"], "state": "forced" if chat["state"] == "closed" and chat["forced"] else chat["state"],
             "members": chat["members"], "left": chat["left"], "last": chat["last"],
-            "last_row": rows[-1]["id"] if rows else None, "rows": len(rows),
+            "last_row": chat.get("_last_row") or (rows[-1]["id"] if rows else None), "rows": chat.get("_row_count", len(rows)),
         })
     chats.sort(key=lambda chat: chat["last"] or "", reverse=True)
     return {"chats": chats, "sessions": session_handles()}
@@ -3983,7 +4183,7 @@ def _json_default(value):
     raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
 
 
-_INDEX_VERSION = 8
+_INDEX_VERSION = 14
 
 
 def _indexed_epoch(inputs: dict | None = None) -> dict:
@@ -4009,9 +4209,86 @@ def _indexed_room_groups(room_events: list[dict]) -> dict[str, list[dict]]:
     return grouped
 
 
-def _indexed_digest(events: list[dict]) -> str:
-    canonical = json.dumps(events, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(canonical.encode()).hexdigest()
+def _indexed_digest(events: list[dict], initial: str | None = None) -> str:
+    digest = bytes.fromhex(initial) if initial else bytes()
+    for event in events:
+        canonical = json.dumps(event, sort_keys=True, separators=(",", ":"))
+        digest = hashlib.sha256(digest + canonical.encode()).digest()
+    return digest.hex()
+
+
+def _indexed_advance(events: list[dict], initial: str | None = None, count: int = 0,
+                     checkpoints: list[dict] | None = None) -> tuple[str, list[dict], int]:
+    checkpoints = list(checkpoints or [])
+    digest = initial
+    for event in events:
+        digest = _indexed_digest([event], digest)
+        count += 1
+        if count % PAGE == 0:
+            checkpoints.append({"id": event["id"], "digest": digest})
+    return digest or "", checkpoints, count
+
+
+def _indexed_checkpoints(events: list[dict]) -> list[dict]:
+    return _indexed_advance(events)[1]
+
+
+def _checkpoint_scope(room: str, tip: str | None) -> dict:
+    return {"stream": STREAM, "room": room, "empty": tip is None} if tip is None else {
+        "stream": STREAM, "room": room, "through_event_id": tip,
+    }
+
+
+def _checkpoint_many(scopes: list[dict], rebuild: bool = False) -> list[dict] | None:
+    tool = "mempalace_event_checkpoint_rebuild" if rebuild else "mempalace_event_checkpoint"
+    try:
+        result = _rpc(tool, {"requests": scopes})
+    except LogstreamError as exc:
+        if exc.code in (-32601, -32602):
+            return None
+        raise
+    checkpoints = result.get("checkpoints")
+    return checkpoints if isinstance(checkpoints, list) and len(checkpoints) == len(scopes) else None
+
+
+def _checkpoint_many_matches(scopes: list[dict], stored: list[dict]) -> bool | None:
+    checkpoints = _checkpoint_many(scopes)
+    if checkpoints is None:
+        return None
+    return all(checkpoint.get("ready") and checkpoint.get("checkpoint_version") == 1
+               and checkpoint.get("source_replica") == stored_proof.get("source_replica")
+               and checkpoint.get("source_epoch") == stored_proof.get("source_epoch")
+               and checkpoint.get("through_event_id") == stored_proof.get("through_event_id")
+               and checkpoint.get("digest") == stored_proof.get("digest")
+               for checkpoint, stored_proof in zip(checkpoints, stored))
+
+
+def _rebuild_checkpoint_scope(scope: dict) -> dict | None:
+    deadline = time.monotonic() + 300
+    for _ in range(1000):
+        if time.monotonic() >= deadline:
+            return None
+        checkpoints = _checkpoint_many([scope], rebuild=True)
+        if checkpoints is None:
+            return None
+        checkpoint = checkpoints[0]
+        if checkpoint.get("ready"):
+            return checkpoint
+        if checkpoint.get("reason") != "progress":
+            return None
+    return None
+
+
+def _build_checkpoint(room: str, tip: str | None, digest: str) -> dict | None:
+    scope = _checkpoint_scope(room, tip)
+    if tip is None:
+        latest = _rebuild_checkpoint_scope({"stream": STREAM, "room": room})
+        if latest is None or latest.get("through_event_id") is not None:
+            return None
+    checkpoint = _rebuild_checkpoint_scope(scope)
+    if checkpoint is not None and checkpoint.get("digest") == digest:
+        return checkpoint
+    return None
 
 
 def _indexed_record(raw: list[dict], projected: list[dict], bindings: dict, fold_order: int | None, state: dict | None = None) -> dict:
@@ -4032,11 +4309,14 @@ def _indexed_record(raw: list[dict], projected: list[dict], bindings: dict, fold
 
 
 class _VerifiedIndex:
-    def __init__(self) -> None:
+    def __init__(self, read_only: bool = False) -> None:
         self.path = _state_path("verified-index.sqlite3")
         self.db = None
+        self.read_only = read_only
         self.fresh = not self.path.exists()
         if self.fresh:
+            if read_only:
+                raise sqlite3.DatabaseError("verified index does not exist")
             self.path.touch(mode=0o600)
         for path in self._paths():
             if path.exists():
@@ -4044,6 +4324,9 @@ class _VerifiedIndex:
         try:
             self._open()
         except sqlite3.DatabaseError:
+            if read_only:
+                self.close()
+                raise
             self.reset()
 
     def _paths(self) -> list[Path]:
@@ -4056,11 +4339,28 @@ class _VerifiedIndex:
             raise LogstreamError("verified index is not a private regular file")
 
     def _open(self) -> None:
+        if self.read_only:
+            self.db = sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True)
+            return
         self.db = sqlite3.connect(self.path)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=FULL")
         self.db.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-        self.db.execute("CREATE TABLE IF NOT EXISTS chats (id TEXT PRIMARY KEY, document TEXT NOT NULL, members TEXT NOT NULL, digest TEXT NOT NULL, pending INTEGER NOT NULL, fold_order INTEGER)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS chats (id TEXT PRIMARY KEY, document TEXT NOT NULL, members TEXT NOT NULL, digest TEXT NOT NULL, pending INTEGER NOT NULL, fold_order INTEGER, state TEXT NOT NULL, bindings TEXT NOT NULL)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS chat_events (chat_id TEXT NOT NULL, position INTEGER NOT NULL, id TEXT NOT NULL, type TEXT NOT NULL, from_agent TEXT, accepted INTEGER NOT NULL, uncertain INTEGER NOT NULL, row_number INTEGER, document TEXT NOT NULL, delivery TEXT NOT NULL, PRIMARY KEY (chat_id, position))")
+        self.db.execute("CREATE TABLE IF NOT EXISTS source_events (position INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, chat_id TEXT NOT NULL, type TEXT NOT NULL, verified INTEGER NOT NULL, sealed_by TEXT, scope_key TEXT, document TEXT NOT NULL)")
+        self.db.execute("CREATE INDEX IF NOT EXISTS source_pending ON source_events (verified, type, position)")
+        self.db.execute("CREATE INDEX IF NOT EXISTS source_chat ON source_events (chat_id, verified, type, position)")
+        self.db.execute("CREATE INDEX IF NOT EXISTS chat_row_numbers ON chat_events (chat_id, row_number)")
+        self.db.execute("CREATE INDEX IF NOT EXISTS chat_event_ids ON chat_events (chat_id, id)")
+        self.db.execute("CREATE INDEX IF NOT EXISTS chat_uncertain ON chat_events (chat_id, row_number) WHERE uncertain = 1")
+        self.db.execute("CREATE TABLE IF NOT EXISTS chat_visibility (chat_id TEXT NOT NULL, handle TEXT NOT NULL, row_number INTEGER NOT NULL, event_position INTEGER NOT NULL, uncertain INTEGER NOT NULL, PRIMARY KEY (chat_id, handle, row_number))")
+        self.db.execute("CREATE INDEX IF NOT EXISTS visibility_event ON chat_visibility (chat_id, handle, event_position)")
+        self.db.execute("CREATE INDEX IF NOT EXISTS visibility_uncertain ON chat_visibility (chat_id, handle, row_number) WHERE uncertain = 1")
+        chat_columns = {row[1] for row in self.db.execute("PRAGMA table_info(chats)")}
+        event_columns = {row[1] for row in self.db.execute("PRAGMA table_info(chat_events)")}
+        if not {"state", "bindings"} <= chat_columns or "row_number" not in event_columns:
+            raise sqlite3.DatabaseError("verified index schema needs rebuilding")
         for path in self._paths():
             if path.exists():
                 self._check_private(path)
@@ -4075,14 +4375,16 @@ class _VerifiedIndex:
             except FileNotFoundError:
                 pass
         self.path.touch(mode=0o600)
+        self.fresh = True
         self._open()
 
     def close(self) -> None:
-        self.db.close()
+        if self.db is not None:
+            self.db.close()
 
-    def meta(self, key: str):
+    def meta(self, key: str, default=None):
         row = self.db.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
-        return json.loads(row[0]) if row else None
+        return json.loads(row[0]) if row else default
 
     def set_meta(self, key: str, value) -> None:
         self.db.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (key, json.dumps(value, sort_keys=True)))
@@ -4121,6 +4423,49 @@ class _VerifiedIndex:
             raise
         return self._records(documents)
 
+    def shapes_for(self, handle: str | None, chat_id: str | None = None) -> dict[str, dict]:
+        rows = self.db.execute("SELECT id, members, fold_order, state, bindings FROM chats ORDER BY fold_order").fetchall()
+        records = {}
+        for cid, members, fold_order, state, bindings in rows:
+            if handle is not None and handle not in json.loads(members) or chat_id is not None and cid != chat_id:
+                continue
+            records[cid] = {"state": json.loads(state), "bindings": json.loads(bindings), "fold_order": fold_order}
+        return records
+
+    def source_position(self, event_id: str | None) -> int | None:
+        if event_id is None:
+            return None
+        row = self.db.execute("SELECT position FROM source_events WHERE id = ?", (event_id,)).fetchone()
+        return row[0] if row else None
+
+    def source_events(self, verified: bool | None = None, after: int | None = None,
+                      chats: set[str] | None = None, chat_only: bool = False) -> list[dict]:
+        clauses, params = [], []
+        if chat_only:
+            clauses.append(f"type IN ({','.join('?' * len(CHAT_TYPES))})")
+            params.extend(sorted(CHAT_TYPES))
+        if verified is not None:
+            clauses.append("verified = ?")
+            params.append(int(verified))
+        if after is not None:
+            clauses.append("position > ?")
+            params.append(after)
+        if chats is not None:
+            if not chats:
+                return []
+            clauses.append(f"chat_id IN ({','.join('?' * len(chats))})")
+            params.extend(sorted(chats))
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = self.db.execute(
+            f"SELECT position, document FROM source_events{where} ORDER BY position", params).fetchall()
+        return [dict(json.loads(document), _position=position) for position, document in rows]
+
+    def source_scope_verified(self, event: dict) -> bool:
+        scope = scope_of(event)
+        return self.db.execute(
+            "SELECT 1 FROM source_events WHERE chat_id = ? AND sealed_by IS ? AND scope_key = ? AND verified = 1 LIMIT 1",
+            (scope["chat"], scope["sealed_by"], scope["key"])).fetchone() is not None
+
     def entry(self, cid: str) -> dict | None:
         """One chat's stored record with its column values, or None."""
         row = self.db.execute("SELECT document, digest, pending, fold_order FROM chats WHERE id = ?", (cid,)).fetchone()
@@ -4131,22 +4476,88 @@ class _VerifiedIndex:
         record.update(digest=digest, pending=bool(pending), fold_order=fold_order)
         return record
 
-    def save(self, records: dict, tip: str | None, epoch: dict, reset: bool = False, remove=()) -> None:
+    def save(self, records: dict, tip: str | None, epoch: dict, reset: bool = False, remove=(),
+             source_digest: str | None = None, source_checkpoints: list[dict] | None = None, source_count: int = 0,
+             source_events: list[dict] | None = None) -> None:
         with self.db:
             if reset:
                 self.db.execute("DELETE FROM chats")
+                self.db.execute("DELETE FROM chat_events")
+                self.db.execute("DELETE FROM chat_visibility")
+                self.db.execute("DELETE FROM source_events")
             for cid in remove:
                 self.db.execute("DELETE FROM chats WHERE id = ?", (cid,))
+                self.db.execute("DELETE FROM chat_events WHERE chat_id = ?", (cid,))
+                self.db.execute("DELETE FROM chat_visibility WHERE chat_id = ?", (cid,))
             for cid, record in records.items():
                 events = record["events"]
-                members = record["state"]["members"]
-                document = {"events": events, "bindings": record["bindings"], "state": record["state"]}
+                state = record["state"]
+                bindings = record["bindings"]
+                members = state["members"]
+                document = {"events": events, "bindings": bindings, "state": state}
                 self.db.execute(
-                    "INSERT OR REPLACE INTO chats (id, document, members, digest, pending, fold_order) VALUES (?, ?, ?, ?, ?, ?)",
-                    (cid, json.dumps(document, sort_keys=True, default=_json_default), json.dumps(members), record["digest"], int(record["pending"]), record["fold_order"]))
+                    "INSERT OR REPLACE INTO chats (id, document, members, digest, pending, fold_order, state, bindings) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (cid, json.dumps(document, sort_keys=True, default=_json_default), json.dumps(members), record["digest"], int(record["pending"]), record["fold_order"],
+                     json.dumps({key: value for key, value in state.items() if key not in ("accepted", "routes")}, sort_keys=True, default=_json_default),
+                     json.dumps(bindings, sort_keys=True)))
+                self.db.execute("DELETE FROM chat_events WHERE chat_id = ?", (cid,))
+                self.db.execute("DELETE FROM chat_visibility WHERE chat_id = ?", (cid,))
+                deliveries = delivery_states(events, state["routes"], {cid: bindings})
+                stored_events = []
+                row_number = 0
+                for position, event in enumerate(events):
+                    if event["type"] not in CHAT_TYPES:
+                        continue
+                    accepted = event["id"] in state["accepted"]
+                    visible = accepted and ROW_KINDS[event["type"]] not in ("close-request", "forced", "accepted")
+                    row_number += int(visible)
+                    stored_events.append((cid, position, event["id"], event["type"], event.get("from_agent"),
+                                          int(accepted), int(any(value == "uncertain" for value in deliveries.get(event["id"], {}).values())),
+                                          row_number if visible else None,
+                                          json.dumps({key: value for key, value in event.items() if key != "text"}, sort_keys=True),
+                                          json.dumps(deliveries.get(event["id"], {}), sort_keys=True)))
+                self.db.executemany(
+                    "INSERT INTO chat_events (chat_id, position, id, type, from_agent, accepted, uncertain, row_number, document, delivery) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    stored_events)
+                verified_ids = {event["id"] for event in events if event["type"] in CHAT_TYPES}
+                source_ids = [row[0] for row in self.db.execute(
+                    f"SELECT id FROM source_events WHERE chat_id = ? AND type IN ({','.join('?' * len(CHAT_TYPES))})",
+                    (cid, *sorted(CHAT_TYPES)))]
+                self.db.executemany(
+                    "UPDATE source_events SET verified = ? WHERE chat_id = ? AND id = ?",
+                    [(int(event_id in verified_ids), cid, event_id) for event_id in source_ids])
+                for departed in state["left"]:
+                    visible_ids = {event["id"] for event in visible_history(events, state, departed)}
+                    reader_rows = []
+                    reader_number = 0
+                    for position, event in enumerate(events):
+                        if event["id"] not in visible_ids or event["type"] not in ROW_KINDS \
+                                or ROW_KINDS[event["type"]] in ("close-request", "forced", "accepted"):
+                            continue
+                        reader_number += 1
+                        reader_rows.append((cid, departed, reader_number, position,
+                                            int(any(value == "uncertain" for value in deliveries.get(event["id"], {}).values()))))
+                    self.db.executemany(
+                        "INSERT INTO chat_visibility (chat_id, handle, row_number, event_position, uncertain) VALUES (?, ?, ?, ?, ?)",
+                        reader_rows)
+            if source_events is not None:
+                first = source_count - len(source_events)
+                verified = {event["id"] for cid, record in records.items() for event in record["events"]
+                            if (event.get("correlation_id") or "") == cid and event["type"] in CHAT_TYPES}
+                self.db.executemany(
+                    "INSERT OR REPLACE INTO source_events (position, id, chat_id, type, verified, sealed_by, scope_key, document) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    [(first + position, event["id"], event.get("correlation_id") or "", event["type"],
+                      int(event["id"] in verified), scope_of(event).get("sealed_by"), scope_of(event)["key"],
+                      json.dumps(event, sort_keys=True))
+                     for position, event in enumerate(source_events)])
             self.set_meta("tip", tip)
             self.set_meta("epoch", epoch)
             self.set_meta("version", _INDEX_VERSION)
+            if source_digest is not None:
+                self.set_meta("source_digest", source_digest)
+                self.set_meta("source_checkpoints", source_checkpoints or [])
+                self.set_meta("source_count", source_count)
+                self.set_meta("source_checkpoint", _build_checkpoint(ROOM_CHAT, tip, source_digest))
 
 
 def _moment(value) -> bool:
@@ -4195,7 +4606,7 @@ def _appended_record(entry: dict | None, raw: list[dict], hosts: set[str] | None
     accepted = {(cid, event["key"]) for event in folded}
     known = {(event["key"], event.get("sealed_by") or "") for event in folded}
     my_host = socket.gethostname()
-    vouched = authenticated_hosts()
+    vouched = authenticated_hosts(handles=_chat_presence_handles(tail))
     candidates = []
     for event in tail:
         if event["type"] not in CHAT_TYPES:
@@ -4239,6 +4650,191 @@ def _indexed_state(record: dict) -> dict:
     return state
 
 
+def _indexed_reclaim_observations(index: _VerifiedIndex) -> None:
+    cursor = read_state(observation_cursor_name()).get("cursor")
+    recovering = getattr(_OBSERVATION_LOCAL, "recovering", False)
+    if recovering:
+        _reclaim_observations_locked(index.source_events(verified=True), index.source_events())
+        return
+    position = index.source_position(cursor)
+    if cursor is not None and position is None:
+        _reset_observations()
+        cursor = position = None
+    pending = index.source_events(verified=False, after=position, chat_only=True)
+    blocked = None
+    settled = []
+    for event in pending:
+        if event["type"] not in CHAT_TYPES:
+            continue
+        if blocked is None and _hold_expired(event):
+            settled.append(event)
+        else:
+            if blocked is None:
+                blocked = event["_position"]
+            _hold_expired(event)
+    observed_ids = [key.split("|", 1)[1] for key in _OBSERVATION_LOCAL.observed if key.startswith(f"{me()}|")]
+    found = set()
+    verified_observed = []
+    for start in range(0, len(observed_ids), 500):
+        chunk = observed_ids[start:start + 500]
+        placeholders = ",".join("?" * len(chunk))
+        found.update(row[0] for row in index.db.execute(
+            f"SELECT id FROM source_events WHERE id IN ({placeholders})", chunk))
+        verified_observed.extend({"id": row[0]} for row in index.db.execute(
+            f"SELECT id FROM source_events WHERE verified = 1 AND id IN ({placeholders})", chunk))
+    _release_observations(verified_observed)
+    if cursor is None:
+        _release_observation_keys({f"{me()}|{event_id}" for event_id in set(observed_ids) - found})
+    for event in settled:
+        _settle_observation(event, persist=False)
+    boundary = blocked if blocked is not None else index.meta("source_count", 0)
+    row = index.db.execute(
+        f"SELECT id FROM source_events WHERE position < ? AND type IN ({','.join('?' * len(CHAT_TYPES))}) ORDER BY position DESC LIMIT 1",
+        (boundary, *sorted(CHAT_TYPES))).fetchone()
+    new_cursor = row[0] if row else None
+    if new_cursor != cursor:
+        write_state(observation_cursor_name(), {"version": INBOX_CURSOR_VERSION, "cursor": new_cursor,
+                                               "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+    _OBSERVATION_LOCAL.reconciled_cursor = cursor
+    _OBSERVATION_LOCAL.reconciled_events = [event for event in pending
+                                            if new_cursor is None or event["_position"] > index.source_position(new_cursor)]
+
+
+def _indexed_numbered_rows(index: _VerifiedIndex, cid: str, page: dict | None) -> tuple[list[dict], int, str | None, int, str | None]:
+    content_free = bool(page and page.get("content_free"))
+    total = index.db.execute("SELECT MAX(row_number) FROM chat_events WHERE chat_id = ?", (cid,)).fetchone()[0] or 0
+    last = index.db.execute("SELECT id FROM chat_events WHERE chat_id = ? AND row_number = ?", (cid, total)).fetchone()
+    if content_free:
+        return [], 0, None, total, last[0] if last else None
+    end = total
+    if page and page["before"] is not None:
+        found = index.db.execute(
+            "SELECT row_number FROM chat_events WHERE chat_id = ? AND id = ? AND row_number IS NOT NULL", (cid, page["before"])).fetchone()
+        if not found:
+            _cursor_error("before cursor is not a visible row in the selected chat")
+        end = found[0] - 1
+    recent = page["recent"] if page else total
+    start = max(0, end - recent)
+    if page and page["through"] and start:
+        anchors = page["through"]
+        earlier = index.db.execute(
+            f"SELECT MIN(row_number) FROM chat_events INDEXED BY chat_event_ids WHERE chat_id = ? AND row_number <= ? AND id IN ({','.join('?' * len(anchors))})",
+            (cid, start, *anchors)).fetchone()[0]
+        if earlier is not None:
+            start = earlier - 1
+    rows = index.db.execute(
+        "SELECT document, delivery FROM chat_events WHERE chat_id = ? AND row_number > ? AND row_number <= ? ORDER BY row_number LIMIT ?",
+        (cid, start, end, end - start)).fetchall()
+    uncertain = None
+    if start:
+        row = index.db.execute(
+            "SELECT id FROM chat_events WHERE chat_id = ? AND row_number <= ? AND uncertain = 1 ORDER BY row_number DESC LIMIT 1",
+            (cid, start)).fetchone()
+        uncertain = "a2a" + delivery_tag({"id": row[0]}) if row else None
+    prepared = []
+    for document, delivery in rows:
+        event = json.loads(document)
+        prepared.append(_ledger_row(event, {event["id"]: json.loads(delivery)}, False))
+    return prepared, start, uncertain, total, last[0] if last else None
+
+
+def _indexed_departed_rows(index: _VerifiedIndex, cid: str, handle: str, page: dict | None) -> tuple[list[dict], int, str | None, int, str | None]:
+    joined = "chat_visibility AS v JOIN chat_events AS e ON e.chat_id = v.chat_id AND e.position = v.event_position"
+    params: list = [cid, handle]
+    scope = "v.chat_id = ? AND v.handle = ?"
+    visibility_scope = "chat_id = ? AND handle = ?"
+    total = index.db.execute(f"SELECT MAX(v.row_number) FROM {joined} WHERE {scope}", params).fetchone()[0] or 0
+    last = index.db.execute(f"SELECT e.id FROM {joined} WHERE {scope} AND v.row_number = ?", (*params, total)).fetchone()
+    end = total
+    if page and page["before"] is not None:
+        position = index.db.execute(
+            "SELECT position FROM chat_events INDEXED BY chat_event_ids WHERE chat_id = ? AND id = ?",
+            (cid, page["before"])).fetchone()
+        found = index.db.execute(
+            f"SELECT row_number FROM chat_visibility WHERE {visibility_scope} AND event_position = ?",
+            (*params, position[0] if position else -1)).fetchone()
+        if not found:
+            _cursor_error("before cursor is not a visible row in the selected chat")
+        end = found[0] - 1
+    recent = page["recent"] if page else total
+    start = max(0, end - recent)
+    if page and page["through"] and start:
+        anchors = page["through"]
+        positions = [row[0] for row in index.db.execute(
+            f"SELECT position FROM chat_events INDEXED BY chat_event_ids WHERE chat_id = ? AND id IN ({','.join('?' * len(anchors))})",
+            (cid, *anchors))]
+        earlier = None
+        if positions:
+            earlier = index.db.execute(
+                f"SELECT MIN(row_number) FROM chat_visibility INDEXED BY visibility_event WHERE {visibility_scope} AND row_number <= ? AND event_position IN ({','.join('?' * len(positions))})",
+                (*params, start, *positions)).fetchone()[0]
+        if earlier is not None:
+            start = earlier - 1
+    rows = index.db.execute(
+        f"SELECT e.document, e.delivery FROM {joined} WHERE {scope} AND v.row_number > ? AND v.row_number <= ? ORDER BY v.row_number LIMIT ?",
+        (*params, start, end, end - start)).fetchall()
+    uncertain = None
+    if start:
+        position = index.db.execute(
+            f"SELECT event_position FROM chat_visibility WHERE {visibility_scope} AND row_number <= ? AND uncertain = 1 ORDER BY row_number DESC LIMIT 1",
+            (*params, start)).fetchone()
+        row = index.db.execute("SELECT id FROM chat_events WHERE chat_id = ? AND position = ?",
+                               (cid, position[0])).fetchone() if position else None
+        uncertain = "a2a" + delivery_tag({"id": row[0]}) if row else None
+    prepared = []
+    for document, delivery in rows:
+        event = json.loads(document)
+        prepared.append(_ledger_row(event, {event["id"]: json.loads(delivery)}, False))
+    return prepared, start, uncertain, total, last[0] if last else None
+
+
+def _indexed_page_rows(index: _VerifiedIndex, cid: str, state: dict, handle: str, page: dict | None) -> tuple[list[dict], int, str | None, int, str | None]:
+    content_free = bool(page and page.get("content_free"))
+    if content_free or handle not in state["left"]:
+        return _indexed_numbered_rows(index, cid, page)
+    return _indexed_departed_rows(index, cid, handle, page)
+
+
+def _indexed_required_document(handle: str, observe: bool, index: _VerifiedIndex, page: dict | None) -> dict:
+    content_free = bool(page and page.get("content_free"))
+    records = index.shapes_for(None if content_free else handle, page["chat_id"] if page else None)
+    if page and page["chat_id"] is not None and not records:
+        _cursor_error("before cursor names a chat outside this agent's visible history")
+    member_states = {cid: _indexed_state(record) for cid, record in records.items()}
+    unreadable = {}
+    if not content_free:
+        position = None
+        if observe:
+            _indexed_reclaim_observations(index)
+            cursor = read_state(observation_cursor_name()).get("cursor")
+            position = index.source_position(cursor)
+        pending = index.source_events(verified=False, after=position, chats=set(member_states), chat_only=True)
+        unreadable = _unreadable_events_by_chat(member_states, [], pending, observe, index.source_scope_verified)
+    known = presence_harnesses({member for state in member_states.values() for member in state["members"]})
+    chats = []
+    for cid, state in member_states.items():
+        record = records[cid]
+        rows, older_count, older_uncertain, row_count, last_row = _indexed_page_rows(index, cid, state, handle, page)
+        events, deliveries = [], {}
+        if state["state"] == "invited" and not content_free:
+            invite = index.db.execute(
+                "SELECT document, delivery FROM chat_events WHERE chat_id = ? AND type = 'chat.invite' ORDER BY position LIMIT 1", (cid,)).fetchone()
+            if invite:
+                events = [json.loads(invite[0])]
+                deliveries = {events[0]["id"]: json.loads(invite[1])}
+        chat = _ledger_chat_document(handle, cid, state, events, record["bindings"], known,
+                                     unreadable.get(cid, []), page, rows, deliveries)
+        if page:
+            chat.update(older_count=older_count, older_uncertain_tag=older_uncertain,
+                        _row_count=row_count, _last_row=last_row)
+        chats.append(chat)
+    chats.sort(key=lambda chat: chat["last"] or "", reverse=True)
+    document = {"agent": handle, "chats": chats}
+    if page and not content_free:
+        document["_page_applied"] = True
+    return document
+
+
 def _indexed_document(handle: str, records: dict[str, dict], room_events: list[dict], observe: bool, page: dict | None = None) -> dict:
     grouped = {cid: record["events"] for cid, record in records.items()}
     bindings = {cid: record["bindings"] for cid, record in records.items()}
@@ -4258,11 +4854,46 @@ def _indexed_document(handle: str, records: dict[str, dict], room_events: list[d
         observation_events = room_events
     member_events = [event for event in observation_events if (event.get("correlation_id") or "") in member_states]
     unreadable = {} if content_free else _unreadable_events_by_chat(member_states, verified, member_events, observe)
-    known = presence_harnesses()
+    known = presence_harnesses({member for st in member_states.values() for member in st["members"]})
     chats = [_ledger_chat_document(handle, cid, st, grouped[cid], bindings, known, unreadable.get(cid, []), page)
              for cid, st in member_states.items()]
     chats.sort(key=lambda chat: chat["last"] or "", reverse=True)
     return {"agent": handle, "chats": chats}
+
+
+def _generation_commitment(tip: str | None, epoch: dict, digest: str, presence_tip: str | None, presence_digest: str) -> str:
+    commitment = json.dumps({"chat_tip": tip, "chat_digest": digest, "presence_tip": presence_tip,
+                             "presence_digest": presence_digest, "epoch": epoch, "verifier_version": _INDEX_VERSION},
+                            sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(commitment.encode()).hexdigest()
+
+
+def _check_required_generation(tip: str | None, epoch: dict, generation: str | None) -> None:
+    current = _VerifiedIndex(read_only=True)
+    try:
+        presence = _presence_state_read(_state_path("presence-state.json"))
+        actual = None
+        if generation is not None and presence is not None:
+            actual = _generation_commitment(tip, epoch, current.meta("source_digest"),
+                                            (presence.get("tip") or {}).get("id"), presence.get("source_digest"))
+        local_epoch = _verification_epoch()
+        changed = (generation is None or current.meta("version") != _INDEX_VERSION or current.meta("tip") != tip
+                   or current.meta("epoch") != epoch or actual != generation
+                   or any(epoch.get(key) != value for key, value in local_epoch.items()))
+        stored_proof = current.meta("source_checkpoint")
+        presence_proof = (presence or {}).get("source_checkpoint")
+        if stored_proof and presence_proof:
+            matches = _checkpoint_many_matches(
+                [_checkpoint_scope(ROOM_CHAT, tip), _checkpoint_scope(ROOM_PRESENCE, (presence.get("tip") or {}).get("id"))],
+                [stored_proof, presence_proof])
+            if matches is None:
+                changed = changed or not _verified_projection_status(snapshot=True)["ready"]
+            else:
+                changed = changed or not matches
+    finally:
+        current.close()
+    if changed:
+        raise SystemExit(75)
 
 
 def _indexed_hydrate(handle: str, observe: bool, index: _VerifiedIndex, room_events: list[dict], epoch: dict, page: dict | None) -> dict:
@@ -4279,17 +4910,25 @@ def _indexed_hydrate(handle: str, observe: bool, index: _VerifiedIndex, room_eve
     current_tip = room_events[-1]["id"] if room_events else None
     if recorded_chat_hosts() == hosts:
         epoch[CHAT_HOSTS_NAME] = _verification_epoch()[CHAT_HOSTS_NAME]
-    index.save(records, current_tip, epoch, reset=True)
+    index.save(records, current_tip, epoch, reset=True, source_digest=_indexed_digest(room_events),
+               source_checkpoints=_indexed_checkpoints(room_events), source_count=len(room_events), source_events=room_events)
     return document
 
 
-def _indexed_ledger_from(handle: str, observe: bool, index: _VerifiedIndex, page: dict | None = None, revision_inputs: dict | None = None) -> dict:
-    room_events = list_events(room=ROOM_CHAT)
-    current_tip = room_events[-1]["id"] if room_events else None
+def _indexed_ledger_from(handle: str, observe: bool, index: _VerifiedIndex, page: dict | None = None,
+                         revision_inputs: dict | None = None, required: bool = False, generation: str | None = None) -> dict:
+    current_tip = revision_inputs["chat_tip"] if required else None
     epoch = _indexed_epoch(revision_inputs)
     stored_tip = index.meta("tip")
     stored_epoch = index.meta("epoch")
     version = index.meta("version")
+    if required:
+        _check_required_generation(current_tip, epoch, generation)
+        document = _indexed_required_document(handle, observe, index, page)
+        _check_required_generation(current_tip, epoch, generation)
+        return document
+    room_events = list_events(room=ROOM_CHAT)
+    current_tip = room_events[-1]["id"] if room_events else None
     if version != _INDEX_VERSION and not index.fresh:
         index.reset()
     ids = {event["id"] for event in room_events}
@@ -4319,6 +4958,7 @@ def _indexed_ledger_from(handle: str, observe: bool, index: _VerifiedIndex, page
     if keys_changed or presence_changed:
         _HOSTS_CACHE.update(at=0.0)
         _PRESENCE_STATE_MEMO.update(derived=None, at=0.0)
+    _PRESENCE_SCOPED_SNAPSHOT.clear()
     if any(cid not in metadata for cid in current) or any(cid in metadata and metadata[cid]["fold_order"] is None for cid in changed):
         return _indexed_hydrate(handle, observe, index, room_events, epoch, page)
 
@@ -4336,26 +4976,286 @@ def _indexed_ledger_from(handle: str, observe: bool, index: _VerifiedIndex, page
             projected = list(verified) + [event for event in raw if event["type"] == "event.ack"]
             record = _indexed_record(raw, projected, bindings.get(cid, {}), metadata[cid]["fold_order"])
         updated[cid] = record
-    if updated or removed or stored_tip != current_tip or stored_epoch != epoch:
-        index.save(updated, current_tip, epoch, remove=removed)
+    if updated or removed or stored_tip != current_tip or stored_epoch != epoch \
+            or (index.meta("source_checkpoint") is None and _checkpoint_many([_checkpoint_scope(ROOM_CHAT, current_tip)]) is not None):
+        index.save(updated, current_tip, epoch, remove=removed, source_digest=_indexed_digest(room_events),
+                   source_checkpoints=_indexed_checkpoints(room_events), source_count=len(room_events), source_events=delta)
     return _indexed_document(handle, index.records_for(handle), room_events, observe, page)
 
 
-def _indexed_ledger(handle: str, observe: bool = True, page: dict | None = None, revision_inputs: dict | None = None) -> dict:
-    index = _VerifiedIndex()
+def _indexed_ledger(handle: str, observe: bool = True, page: dict | None = None,
+                    revision_inputs: dict | None = None, required: bool = False, generation: str | None = None) -> dict:
+    index = None
     try:
         try:
-            return _indexed_ledger_from(handle, observe, index, page, revision_inputs)
+            index = _VerifiedIndex(read_only=required)
+            return _indexed_ledger_from(handle, observe, index, page, revision_inputs, required, generation)
         except (sqlite3.DatabaseError, json.JSONDecodeError):
+            if required:
+                raise SystemExit(75)
+            if index is None:
+                index = _VerifiedIndex()
             index.reset()
             return _indexed_ledger_from(handle, observe, index, page, revision_inputs)
     finally:
-        index.close()
+        if index is not None:
+            index.close()
 
 
-def presence_harnesses() -> dict[str, str]:
+_LATEST_SOURCE = object()
+
+
+def _verified_source_events(room: str, checkpoints: list[dict], cut=_LATEST_SOURCE) -> tuple[list[dict], str | None]:
+    filters = {"room": room, "stream": STREAM, "limit": PAGE}
+
+    def finish(events: list[dict], tip=_LATEST_SOURCE) -> tuple[list[dict], str | None]:
+        if tip is _LATEST_SOURCE:
+            tip = events[-1]["id"] if events else None
+        if cut is not _LATEST_SOURCE:
+            tip = cut
+        if tip is not None:
+            ids = [event["id"] for event in events]
+            if tip in ids:
+                events = events[:ids.index(tip) + 1]
+            else:
+                tip = events[-1]["id"] if events else None
+        if _EVENTS_SNAPSHOT is not None:
+            _EVENTS_SNAPSHOT[tuple(sorted(filters.items()))] = list(events)
+            _EVENTS_SNAPSHOT[(("room", room),)] = list(events)
+        return events, tip
+
+    if cut is None:
+        return finish([])
+    if not checkpoints:
+        return finish(_paged_events(filters))
+    tip = _room_tip(room) if cut is _LATEST_SOURCE else cut
+    try:
+        if not all(isinstance(checkpoint, dict) and isinstance(checkpoint.get("id"), str)
+                   and isinstance(checkpoint.get("digest"), str) for checkpoint in checkpoints):
+            raise ValueError("invalid source checkpoints")
+
+        def page(checkpoint: dict | None) -> list[dict]:
+            query = dict(filters)
+            if checkpoint is not None:
+                query["since_event_id"] = checkpoint["id"]
+            rows = _rpc("mempalace_event_list", {**query, "order": "asc"}).get("events") or []
+            sequences = [row.get("seq") for row in rows]
+            if any(not isinstance(seq, int) for seq in sequences) or sequences != sorted(set(sequences)):
+                raise LogstreamError(_UNORDERED)
+            return rows
+
+        starts = [None] + checkpoints[:-1]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(starts))) as executor:
+            pages = list(executor.map(page, starts))
+        events = []
+        digest = None
+        for checkpoint, rows in zip(checkpoints, pages):
+            ids = [row.get("id") for row in rows]
+            if checkpoint["id"] not in ids:
+                raise ValueError("source checkpoint is missing")
+            rows = rows[:ids.index(checkpoint["id"]) + 1]
+            if len(rows) != PAGE or _indexed_digest(rows, digest) != checkpoint["digest"]:
+                raise ValueError("source checkpoint changed")
+            events.extend(rows)
+            digest = checkpoint["digest"]
+        tail = _paged_events(dict(filters), since=checkpoints[-1]["id"])
+        events.extend(tail)
+        if tip not in [event["id"] for event in events]:
+            raise ValueError("source cut is missing")
+        return finish(events, tip)
+    except (ValueError, LogstreamError) as exc:
+        if isinstance(exc, LogstreamError) and str(exc) != _UNORDERED and not _cursor_refused(exc) \
+                and not (exc.code == -32602 and "Unknown parameter 'order'" in str(exc)):
+            raise
+        return finish(_paged_events(filters))
+
+
+def _verified_projection_status(snapshot: bool = False) -> dict:
+    if not _state_path("verified-index.sqlite3").exists():
+        return {"ready": False, "source_tip": None, "projection_tip": None,
+                "epoch": _indexed_epoch(), "verifier_version": _INDEX_VERSION,
+                "projection_ready": False, "presence_ready": False}
+    projection_tip = None
+    stored_epoch = stored_digest = stored_version = stored_proof = None
+    source_checkpoints = []
+    if _state_path("verified-index.sqlite3").exists():
+        index = None
+        try:
+            index = _VerifiedIndex(read_only=True)
+            projection_tip = index.meta("tip")
+            stored_epoch = index.meta("epoch")
+            stored_digest = index.meta("source_digest")
+            stored_version = index.meta("version")
+            stored_proof = index.meta("source_checkpoint")
+            source_checkpoints = index.meta("source_checkpoints", [])
+            if (projection_tip is not None and not isinstance(projection_tip, str)) \
+                    or (stored_epoch is not None and not isinstance(stored_epoch, dict)) \
+                    or (stored_digest is not None and not isinstance(stored_digest, str)) \
+                    or (stored_version is not None and not isinstance(stored_version, int)) \
+                    or (stored_proof is not None and not isinstance(stored_proof, dict)) \
+                    or not isinstance(source_checkpoints, list):
+                raise ValueError("invalid verified index metadata")
+        except (sqlite3.DatabaseError, json.JSONDecodeError, ValueError):
+            projection_tip = None
+            stored_epoch = stored_digest = stored_version = stored_proof = None
+            source_checkpoints = []
+        finally:
+            if index is not None:
+                index.close()
+    presence_doc = _presence_state_read(_state_path("presence-state.json"))
+    presence_cut = (presence_doc or {}).get("tip") or {}
+    presence_proof = (presence_doc or {}).get("source_checkpoint")
+    proof_ready = presence_proof_ready = False
+    current = presence_events = []
+    current_tip = projection_tip
+    presence_tip = presence_cut.get("id")
+    proof_available = False
+    if stored_proof and presence_proof:
+        scopes = ([_checkpoint_scope(ROOM_CHAT, projection_tip), _checkpoint_scope(ROOM_PRESENCE, presence_tip)]
+                  if snapshot else [{"stream": STREAM, "room": ROOM_CHAT}, {"stream": STREAM, "room": ROOM_PRESENCE}])
+        proofs = _checkpoint_many(scopes)
+        if not snapshot and proofs:
+            empty = [index for index, checkpoint in enumerate(proofs)
+                     if checkpoint.get("ready") and checkpoint.get("through_event_id") is None]
+            if empty:
+                replacements = _checkpoint_many([_checkpoint_scope(scopes[index]["room"], None) for index in empty])
+                if replacements is not None:
+                    for index, replacement in zip(empty, replacements):
+                        proofs[index] = replacement
+        proof_available = proofs is not None
+        if proof_available:
+            matches = [checkpoint.get("ready") and checkpoint.get("checkpoint_version") == 1
+                       and checkpoint.get("source_replica") == stored.get("source_replica")
+                       and checkpoint.get("source_epoch") == stored.get("source_epoch")
+                       and checkpoint.get("through_event_id") == stored.get("through_event_id")
+                       and checkpoint.get("digest") == stored.get("digest")
+                       for checkpoint, stored in zip(proofs, [stored_proof, presence_proof])]
+            proof_ready, presence_proof_ready = matches
+            if not snapshot:
+                current_tip = proofs[0].get("through_event_id")
+    if not proof_ready and not proof_available:
+        current, current_tip = _verified_source_events(
+            ROOM_CHAT, source_checkpoints, projection_tip if snapshot else _LATEST_SOURCE)
+        presence_events, presence_tip = _verified_source_events(
+            ROOM_PRESENCE, (presence_doc or {}).get("source_checkpoints") or [],
+            presence_cut.get("id") if snapshot else _LATEST_SOURCE)
+    local_epoch = _verification_epoch()
+    epoch = ({**local_epoch, "presence_tip": (stored_epoch or {}).get("presence_tip"),
+              "keys_tip": (stored_epoch or {}).get("keys_tip")} if snapshot else _indexed_epoch())
+    epoch_matches = (all((stored_epoch or {}).get(key) == value for key, value in local_epoch.items())
+                     if snapshot else stored_epoch == epoch)
+    ready = (stored_version == _INDEX_VERSION and projection_tip == current_tip and epoch_matches
+             and (proof_ready or (not proof_available and stored_digest == _indexed_digest(current))))
+    presence_ready = bool(presence_doc and (presence_proof_ready or (not proof_available and presence_doc.get("source_digest") == _indexed_digest(presence_events)))
+                          and (presence_doc.get("tip") or {}).get("id") == presence_tip
+                          and (not snapshot or presence_tip == (stored_epoch or {}).get("presence_tip")))
+    result = {"ready": bool(ready and presence_ready), "source_tip": current_tip,
+              "projection_tip": projection_tip, "epoch": epoch,
+              "verifier_version": _INDEX_VERSION, "projection_ready": bool(ready),
+              "presence_ready": presence_ready}
+    if snapshot and result["ready"]:
+        result["verified_generation"] = _generation_commitment(
+            projection_tip, stored_epoch, stored_digest, presence_tip, presence_doc["source_digest"])
+        result["revision_inputs"] = {"chat_tip": projection_tip, "presence_tip": epoch["presence_tip"],
+                                     "keys_tip": epoch["keys_tip"],
+                                     "verification_epoch": {key: value for key, value in local_epoch.items()}}
+        _PRESENCE_STATE_MEMO.update(derived=_derive_presence(presence_doc["maps"]), at=time.perf_counter())
+    return result
+
+
+@contextlib.contextmanager
+def _verified_writer():
+    path = _state_path("verified-index.lock")
+    try:
+        with open(path, "a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise SystemExit(75)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+    except OSError:
+        raise SystemExit(75)
+
+
+def _advance_verified_projection() -> dict:
+    snapshot_events()
+    try:
+        status = _verified_projection_status(snapshot=True)
+        release_events()
+        snapshot_events()
+        if not status["projection_ready"]:
+            index = _VerifiedIndex()
+            index.reset()
+            index.close()
+            filters = {"room": ROOM_CHAT, "stream": STREAM, "limit": PAGE}
+            events, _ = _verified_source_events(ROOM_CHAT, [])
+            _EventsCache(filters).replace(events, tip={"id": events[-1]["id"], "seq": events[-1].get("seq")} if events else None)
+        if not status["presence_ready"]:
+            _state_path("presence-state.json").unlink(missing_ok=True)
+        _presence_state_refresh()
+        _indexed_ledger(me(), observe=False)
+        return _verified_projection_status()
+    finally:
+        release_events()
+
+
+def cmd_verify(args) -> None:
+    if sum(bool(value) for value in (args.status, args.once, args.follow)) != 1:
+        raise SystemExit("a2a: choose exactly one of --status, --once or --follow")
+    if args.status:
+        print(json.dumps(_verified_projection_status()))
+        return
+    cursor = relay_tip()
+    epoch = {}
+    rebuild = False
+    with _verified_writer():
+        status = _advance_verified_projection()
+        print(json.dumps(status), flush=args.follow)
+        epoch = status["epoch"]
+        rebuild = not status["ready"]
+        if args.follow:
+            while True:
+                try:
+                    if rebuild:
+                        time.sleep(1)
+                        cursor = relay_tip()
+                        rebuild = False
+                    else:
+                        filters = {"since_event_id": cursor, "limit": PAGE} if cursor else {"limit": PAGE}
+                        arrived = wait_events(5000, **filters)
+                        if arrived:
+                            cursor = arrived[-1]["id"]
+                        else:
+                            tip = relay_tip()
+                            current_epoch = _verification_epoch()
+                            if tip == cursor and all(epoch.get(key) == value for key, value in current_epoch.items()):
+                                continue
+                            cursor, epoch = tip, current_epoch
+                except LogstreamError as exc:
+                    if _cursor_refused(exc):
+                        cursor = None
+                        rebuild = True
+                    time.sleep(1)
+                    continue
+                status = _advance_verified_projection()
+                print(json.dumps(status), flush=True)
+                epoch = status["epoch"]
+                rebuild = not status["ready"]
+
+
+def _require_verified_projection() -> tuple[dict, str]:
+    status = _verified_projection_status(snapshot=True)
+    if not status["ready"]:
+        raise SystemExit(75)
+    return status["revision_inputs"], status["verified_generation"]
+
+
+def presence_harnesses(handles: set[str] | None = None) -> dict[str, str]:
     """Every handle vouched presence has named, with the harness it last ran on."""
-    derived = _presence_state_refresh()
+    derived = _presence_scoped(handles) if handles is not None and not _state_path("presence-state.json").exists() else _presence_state_refresh()
     return dict(derived["harness"])
 
 
@@ -4421,6 +5321,9 @@ def session_harness_handles() -> dict[str, dict[str, str]]:
 
 def cmd_ledger(args) -> None:
     options = vars(args)
+    required = options.get("require_verified", False)
+    if required and os.environ.get("A2A_VERIFIED_INDEX") != "1":
+        raise SystemExit("a2a: --require-verified needs A2A_VERIFIED_INDEX=1")
     args.recent = options.get("recent")
     args.chat = options.get("chat")
     args.before = options.get("before")
@@ -4442,39 +5345,58 @@ def cmd_ledger(args) -> None:
             raise SystemExit("--probe cannot be combined with paging or --revision-only")
         _rpc("mempalace_event_list", {"stream": STREAM, "room": ROOM_PRESENCE, "limit": 1})
         return
-    revision_inputs = _revision_inputs() if paged or args.revision_only else None
+    revision_inputs = verified_generation = None
     page = {"recent": args.recent if args.recent is not None else 30, "chat_id": args.chat, "before": args.before, "through": args.through} if paged else None
+
+    def emit(document: dict) -> None:
+        if verified_generation is not None:
+            document = {**document, "verified_generation": verified_generation}
+        print(json.dumps(document, indent=None if args.compact else 2))
+
+    def revision_for(handle: str) -> str:
+        try:
+            revision = _agent_revision(handle, revision_inputs)
+            if required:
+                _check_required_generation(revision_inputs["chat_tip"], _indexed_epoch(revision_inputs), verified_generation)
+            return revision
+        except (sqlite3.DatabaseError, json.JSONDecodeError):
+            raise SystemExit(75)
+
     snapshot_events()
     try:
+        if required:
+            revision_inputs, verified_generation = _require_verified_projection()
+        elif paged or args.revision_only:
+            revision_inputs = _revision_inputs()
         if args.session:
             if not args.harness:
                 raise SystemExit("--for-session needs --harness")
             handle = handle_for_session(args.session, args.harness, getattr(args, "by_harness", False))
             if args.revision_only:
                 # codeql[py/clear-text-logging-sensitive-data]
-                print(json.dumps({"agent": handle, "agent_revision": _agent_revision(handle, revision_inputs)}, indent=None if args.compact else 2))
+                emit({"agent": handle, "agent_revision": revision_for(handle)})
             elif paged:
                 revision = _agent_revision(handle, revision_inputs)
                 # codeql[py/clear-text-logging-sensitive-data]
-                print(json.dumps(_paged_ledger(ledger(handle, revision_inputs, page), revision, args.recent if args.recent is not None else 30, args.chat, args.before, args.through), indent=None if args.compact else 2))
+                emit(_paged_ledger(ledger(handle, revision_inputs, page, required, verified_generation), revision, args.recent if args.recent is not None else 30, args.chat, args.before, args.through))
             else:
                 # codeql[py/clear-text-logging-sensitive-data]
-                print(json.dumps(ledger(handle), indent=None if args.compact else 2))
+                emit(ledger(handle, revision_inputs, required=required, generation=verified_generation))
             return
         handle = args.handle or me()
         if args.revision_only:
             # codeql[py/clear-text-logging-sensitive-data]
-            print(json.dumps({"agent": handle, "agent_revision": _agent_revision(handle, revision_inputs)}, indent=None if args.compact else 2))
+            emit({"agent": handle, "agent_revision": revision_for(handle)})
         elif args.index:
             # codeql[py/clear-text-logging-sensitive-data]
-            print(json.dumps(ledger_index(getattr(args, "by_harness", False)), indent=None if args.compact else 2))
+            emit(ledger_index(getattr(args, "by_harness", False), revision_inputs, required, verified_generation))
         elif paged:
             revision = _agent_revision(handle, revision_inputs)
             # codeql[py/clear-text-logging-sensitive-data]
-            print(json.dumps(_paged_ledger(ledger(handle, revision_inputs, page), revision, args.recent if args.recent is not None else 30, args.chat, args.before, args.through), indent=None if args.compact else 2))
+            emit(_paged_ledger(ledger(handle, revision_inputs, page, required, verified_generation), revision, args.recent if args.recent is not None else 30, args.chat, args.before, args.through))
         else:
             # codeql[py/clear-text-logging-sensitive-data]
-            print(json.dumps(ledger(handle), indent=None if args.compact else 2))
+            emit(ledger(handle, revision_inputs, required=required, generation=verified_generation))
     finally:
         release_events()
 
@@ -4912,6 +5834,11 @@ def _inbox_once(args) -> None:
 
 ACK_WAKE_BATCH_S = 0.1
 
+# A quiet slice of the follower (its wait returned nothing) costs one row,
+# not a fold: the fold returns after this many quiet slices, so what changes
+# without a relay row (a pin added here) is still read within a minute.
+IDLE_REFOLD_SLICES = 12
+
 
 def _ack_only(events: list[dict]) -> bool:
     return bool(events) and all(e.get("type") == "event.ack" for e in events)
@@ -5017,8 +5944,7 @@ def _wait_for_unread() -> None:
             if scan is None:
                 # Sample before the fold so mail arriving during it also
                 # wakes the wait. Older relays may give us the oldest row.
-                rows = _rpc("mempalace_event_list", {"stream": STREAM, "limit": 1}).get("events") or []
-                scan = rows[0]["id"] if rows else None
+                scan = relay_tip()
             if refresh:
                 _HOSTS_CACHE.update(at=0.0)
                 _PUBLIC_KEYS_CACHE.update(at=0.0)
@@ -5065,6 +5991,10 @@ def follow_stream(stop=None, out=None, chat_id: str | None = None) -> None:
     wake prints exactly what `inbox --peek --json` would — the same
     `opened()` view, nothing marked read, because the native receipt is
     what acknowledges.
+
+    A slice that ends without a wake still writes a line, so an extension
+    retries an acknowledgement that failed; but it folds only when the
+    newest row is not the one the last wake named, or when a fold is due.
     """
     out = out or sys.stdout
     stop = stop or (lambda: False)
@@ -5088,15 +6018,19 @@ def follow_stream(stop=None, out=None, chat_id: str | None = None) -> None:
                 pass
             os._exit(0)
         threading.Thread(target=_die_with_parent, daemon=True).start()
-    scan = inbox_cursor(for_delivery=True)
+    scan = None  # the newest row the waits have accounted for
+
+    last = ""  # the last line written, for the slices that fold nothing
 
     def emit() -> None:
+        nonlocal last
         snapshot_events()
         try:
             events = unread(chat_id=chat_id, for_delivery=True)
         finally:
             release_events()
-        out.write(json.dumps([opened(e) for e in events]) + "\n")
+        last = json.dumps([opened(e) for e in events]) + "\n"
+        out.write(last)
         out.flush()
 
     def faulted(exc: LogstreamError) -> None:
@@ -5114,8 +6048,19 @@ def follow_stream(stop=None, out=None, chat_id: str | None = None) -> None:
             time.sleep(backoff_s)
 
     refresh = True
+    quiet = 0  # slices without a wake since the last fold
     while not stop():
+        tip = None
+        quiet_slice = False
         try:
+            if not wakes:
+                # Sampled before the opening fold, so a row that lands during
+                # it still wakes the first wait. The opening line reports
+                # everything unread since the inbox cursor by itself, so the
+                # waits need nothing older than this row: asked from the
+                # cursor instead, a fresh session would replay the whole
+                # room a page at a time, folding after each page.
+                scan = relay_tip()
             if wakes:
                 filters = {"limit": PAGE, "since_event_id": scan} if scan else {"limit": PAGE}
                 arrived = wait_events(int(slice_s * 1000), **filters)
@@ -5129,10 +6074,25 @@ def follow_stream(stop=None, out=None, chat_id: str | None = None) -> None:
                             _HOSTS_CACHE.update(at=0.0)
                             _PUBLIC_KEYS_CACHE.update(at=0.0)
                 else:
-                    refresh = True
+                    # An empty wait is not proof that nothing landed: the relay's
+                    # wait is a polling loop whose polls can queue behind another
+                    # client's reads. The newest row alone says whether one did.
+                    quiet_slice = True
+                    tip = relay_tip()
+                    if tip != scan or quiet + 1 >= IDLE_REFOLD_SLICES:
+                        refresh = True
             if refresh:
                 emit()  # the first line is what arrived while nothing was following
                 refresh = False
+                quiet = 0
+                if quiet_slice:
+                    scan = tip  # folded through this row; the next wake asks for what came after it
+            elif quiet_slice:
+                # What is still unread is what the last line said.
+                quiet += 1
+                if last:
+                    out.write(last)
+                    out.flush()
             elif len(arrived) < PAGE:
                 time.sleep(ACK_WAKE_BATCH_S)
         except LogstreamError as exc:
@@ -6441,6 +7401,10 @@ def build_parser() -> argparse.ArgumentParser:
     selector(q)
     q.add_argument("handle", nargs="*", metavar="HANDLE", help="handles to add; omit CHAT when there is only one live chat")
     q.add_argument("--project", metavar="NAME_OR_ID", help="select the new members' exact project name or ID")
+    q = command("verify", "Maintain verified projections", "Build and continuously advance sealed, content-free verified projections without read receipts.", "a2a verify --status\na2a verify --once\na2a verify --follow", cmd_verify)
+    q.add_argument("--status", action="store_true", help="report projection continuity without changing it")
+    q.add_argument("--once", action="store_true", help="advance the projection once with an exclusive writer lock")
+    q.add_argument("--follow", action="store_true", help="keep the projection current until interrupted")
     q = command("inbox", "Read unread messages", "Show unread messages and acknowledge readable messages by default. Unreadable events stay unread.", "a2a inbox\na2a inbox --peek\na2a inbox --chat CHAT_ID", cmd_inbox)
     q.add_argument("--chat", metavar="ID", help="restrict to this chat ID")
     q.add_argument("--json", action="store_true", help="print verified events as JSON; still acknowledges unless --peek")
@@ -6460,6 +7424,7 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--for", dest="handle", default=None, metavar="HANDLE", help="agent handle (default: your own)")
     q.add_argument("--compact", action="store_true", help="print JSON without indentation")
     q.add_argument("--index", action="store_true", help="export content-free chat IDs, states and members")
+    q.add_argument("--require-verified", action="store_true", help="serve only a projection continuous at read start; exit 75 when not ready")
     q.add_argument("--for-session", dest="session", default=None, metavar="ID", help="resolve this Deck session's handle; requires --harness")
     q.add_argument("--harness", default=None, help="session harness used for its default handle")
     q.add_argument("--by-harness", action="store_true", help="resolve a mixed-harness session by session and harness")

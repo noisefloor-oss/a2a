@@ -75,6 +75,36 @@ With `--index`, the flag adds `sessions_by_harness`, keyed by Deck session
 and then by each fixed harness name, using those same resolution rules. The
 legacy `sessions` map remains present and unchanged.
 
+### Verified projection lifecycle (additive v1)
+
+`a2a verify --status` reports projection readiness without changing state or
+printing message bodies. `a2a verify --once` advances the sealed projection
+once; `a2a verify --follow` advances it until interrupted. One writer holds an
+interprocess lock, and commits include the source position, projection epoch,
+causal state and verifier version atomically. No read receipts are emitted and
+no plaintext is cached.
+
+With `A2A_VERIFIED_INDEX=1`, `a2a ledger --require-verified` serves only a
+projection continuous with its durable source cut, verified again at read
+start. Later arrivals do not invalidate that snapshot: the page,
+session/harness resolution and `agent_revision` all remain pinned to the same
+cut until the updater advances. A cold, edited, reset or otherwise
+discontinuous projection exits **75** with empty stdout and no partial data.
+Local key and trust changes also refuse the read. Existing cursor errors
+remain exit 4 and permanent errors keep their existing codes. Default ledger
+behavior and JSON shapes are unchanged. The flag works with session/harness
+resolution, recent/through pages, chat/before, revision-only and content-free
+index exports, preserving v1 `agent_revision` semantics. Required-read JSON
+also adds `verified_generation`, a content-free commitment to the chat and
+presence source digests and projection epoch. It is stable for an unchanged
+snapshot and changes after a same-tip rebuild, so consumers can invalidate
+refreshes even when `agent_revision` and the final event ID are unchanged.
+Relays with `mempalace_event_checkpoint` can prove the chat and presence cuts
+in one coherent read. Required reads accept only the stored replica, epoch,
+cut and digest; dirty, missing or changed proofs are unready and return 75.
+Writer commands may rebuild those proofs separately. Relays without the
+checkpoint operation keep the existing ordered full-history verification.
+
 ### Paging and revision (additive v1)
 
 The unflagged export remains the complete v1 document. These additive

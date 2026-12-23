@@ -185,6 +185,48 @@ def scenario_harness_index(n: int) -> None:
         record(f"index-by-harness@{n}", total, wall, pages, WALL_BUDGETS[n], pages_budget(n))
 
 
+def scenario_verified_many_rooms() -> None:
+    with bench_relay() as ls:
+        seed(ls, presence=1000, chats=0, chat_events=0)
+        sequence = len(ls.events)
+        for room in range(100):
+            for row in range(30):
+                sequence += 1
+                event = {"id": f"evt_{sequence:06d}", "seq": sequence,
+                         "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(sequence // 1000)),
+                         "type": "chat.invite" if row == 0 else "chat.message", "stream": "a2a", "room": "chat",
+                         "from_agent": "claude-0001", "to_agent": "*", "correlation_id": f"chat-bench-{room:04d}",
+                         "status": "ready", "body": f"room {room} row {row}", "metadata": {}}
+                ls.events.append(event)
+                with open(a2a._key_path(a2a.LEGACY_IDS_NAME), "a") as history:
+                    history.write(event["id"] + "\n")
+                a2a._LEGACY_IDS_CACHE.update(loaded=False)
+        with mock.patch.dict(__import__("os").environ, {"A2A_VERIFIED_INDEX": "1"}):
+            a2a._presence_state_refresh()
+            a2a._indexed_ledger("claude-0001", observe=False)
+            before = len(ls.listings)
+            started = time.perf_counter()
+            a2a.snapshot_events()
+            try:
+                revision_inputs, generation = a2a._require_verified_projection()
+                page = {"recent": 10, "chat_id": None, "before": None, "through": []}
+                document = a2a._paged_ledger(
+                    a2a._indexed_ledger("claude-0001", observe=False, page=page,
+                                        revision_inputs=revision_inputs, required=True, generation=generation),
+                    a2a._agent_revision("claude-0001", revision_inputs), 10, None, None, [])
+            finally:
+                a2a.release_events()
+            wall = time.perf_counter() - started
+            rows = sum(len(chat["rows"]) for chat in document["chats"])
+            output_bytes = len(json.dumps(document).encode())
+            assert rows == 100 * 10, rows
+            assert output_bytes > 100_000, output_bytes
+            RESULTS.append({"scenario": "verified-many-rooms@100", "events": len(ls.events),
+                            "seconds": round(wall, 3), "pages": len(ls.listings) - before,
+                            "budget_seconds": 4.0, "budget_pages": 60, "ok": wall <= 4.0 and len(ls.listings) - before <= 60,
+                            "note": f"bounded recent page per room; rows={rows}, bytes={output_bytes}"})
+
+
 def scenario_relay_profiles(n: int = 1_000) -> None:
     with bench_relay("3.8-refuses-order") as ls:
         seed(ls, presence=n, chats=n // 40, chat_events=4)
@@ -283,6 +325,7 @@ def main() -> int:
     for n in sizes:
         scenario_folds(n)
         scenario_harness_index(n)
+    scenario_verified_many_rooms()
     if not QUICK:
         scenario_relay_profiles()
         scenario_courier_idle()

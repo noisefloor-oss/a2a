@@ -27,6 +27,7 @@ client's history was found reactively, in production:
 | Scenario | What it pins |
 | --- | --- |
 | `presence-cold@N`, `ledger-cold@N`, `index@N` (N = 1k, 5k, 20k) | cold read cost at palace scales past today's ~17k-event rooms |
+| `verified-many-rooms@100` | require-verified recent-page reads across 100 visible rooms, asserting 1,000 bounded rows from 3,000 bodies, output bytes and bounded relay work |
 | `index-by-harness@N` | cold content-free export with per-harness handles for N distinct sessions; missing-harness fallback must stay linear at scale |
 | `presence-warm@N` | the incremental reread: a second read must issue a handful of pages, not the room again (PR #1257's class) |
 | `observations-cold@4000` | with relay listing, verification and body opening stubbed, cold first-observation admission stays bounded and persists through one merge, not thousands of whole-map rewrites |
@@ -46,6 +47,7 @@ noise) and were set from measured baselines:
 | `ledger-cold@1000` | 0.133 s | 4 s |
 | `index@1000` | 0.039 s | 4 s |
 | `index-by-harness@1000` / `@5000` / `@20000` | 0.070 s / 0.370 s / 2.439 s | 4 / 12 / 45 s |
+| `verified-many-rooms@100` | 0.653 s, 1,000 bounded rows / 0 history pages | 4 s / 60 pages |
 
 (Presence baselines are from the suite's first full CI run — the self-hosted
 Linux ARM64 runner, run 40255515074, 2026-10-26, all 16 scenarios passing.
