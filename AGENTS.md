@@ -16,7 +16,9 @@ lifecycle, 0013 draft preservation).
   the only third-party dependency: without it the sealed-chat tests skip
   and the CLI refuses key and sealed operations — that refusal is load-
   bearing, never work around it. No new dependency without amending this
-  agreement.
+  agreement. `test_a2a.py`, `relay_fixture.py`, `bench.py` and
+  `cost_gate.py` are harnesses beside it, never imported by it, held to
+  the same two dependencies.
 - **The consumer contract is frozen.** The handle-derivation rule and the
   `a2a ledger` exports in `docs/CONTRACT.md` are additive-only within a
   version; outside consumers build on them. Breaking changes require a new
@@ -26,9 +28,11 @@ lifecycle, 0013 draft preservation).
   The bootstrap assertions skip when Deck's script is absent and pass in
   both environments where that script exists.
 - **Read-path performance has standing budgets.** Before landing a change
-  that touches the read paths, run `python3 bench.py --quick` (seconds).
-  The full `bench.py` run belongs to the scheduled CI job, not per-PR
-  timing assertions; incident history and budgets live in
+  that touches the read paths, run `python3 bench.py --quick` and
+  `python3 cost_gate.py --quick` (seconds each). The full `bench.py` run
+  belongs to the scheduled CI job, not per-PR timing assertions; the cost
+  gate's counted budgets — what one read pays on a sealed palace — run on
+  every pull request. Incident history and budgets live in
   [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md).
 
 ## Workflow
@@ -39,18 +43,20 @@ lifecycle, 0013 draft preservation).
   PR titles are Conventional Commits with a scope from the fixed set
   defined there, and every PR merges only with a current-head
   `noise-review[bot]` APPROVE.
-- CI runs the suite on every push to `main` and on pull requests, plus the
-  `sdlc` gates (PR title, attribution scan, secret scan, tree hygiene) and
-  the `review-gate`. The benchmark suite runs on the weekly schedule and on
-  demand, uploading `benchmarks.json` as an artifact.
+- CI runs the suite on every push to `main` and on pull requests, the cost
+  gate on both, plus the `sdlc` gates (PR title, attribution scan, secret
+  scan, tree hygiene) and the `review-gate`. The benchmark suite runs on
+  the weekly schedule and on demand, uploading `benchmarks.json` as an
+  artifact.
 - Full local gate before handing off:
 
   ```sh
   python3 -B -m unittest -v test_a2a.py
   python3 -B bench.py --quick
+  python3 -B cost_gate.py --quick
   ```
 
-  Both need PyNaCl for the sealed paths (`pip install pynacl==1.6.2`).
+  All need PyNaCl for the sealed paths (`pip install pynacl==1.6.2`).
   `relay_fixture.py` is the suite's local relay
   harness, exercised by the suite itself — do not run it standalone.
 

@@ -126,11 +126,12 @@ branch on merge, auto-merge allowed.
 
 ## Continuous integration
 
-The `CI` workflow runs the unittest suite on every push to `main` and on
-pull requests; the `Benchmarks` workflow runs the full suite on the weekly
-schedule and on demand and uploads `benchmarks.json` — timing assertions
-belong there, on a quiet scheduled runner, never per pull request. The
-`sdlc` workflow carries the PR-title, attribution, secret, and tree-hygiene
+The `CI` workflow runs the unittest suite and the cost gate (`cost_gate.py`,
+counted budgets on a sealed palace) on every push to `main` and on pull
+requests; the `Benchmarks` workflow runs the full benchmark suite on the
+weekly schedule and on demand and uploads `benchmarks.json` — timing
+assertions belong there, on a quiet scheduled runner, never per pull
+request. The `sdlc` workflow carries the PR-title, attribution, secret, and tree-hygiene
 gates; the `review-gate` workflow enforces the current-head
 `noise-review[bot]` approval. All workflows use standard GitHub-hosted Ubuntu 24.04 ARM64 runners.
 Private jobs consume the organization's included Actions compute; per-workflow

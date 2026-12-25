@@ -1138,6 +1138,53 @@ class PresenceStateTest(A2ACase):
         self.assertEqual(verify.call_count, 20, "the retained-row fold judges each signature once, not once per pass")
         self.assertEqual(derived, reference)
 
+    def test_refresh_verifies_signatures_in_parallel_without_reordering(self):
+        for index in range(40):
+            self.presence(f"agent-{index % 4}", kind="agent.online" if index % 2 else "agent.idle")
+        def folded():
+            maps = {"rows": {}, "scans": {}}
+            a2a._fold_presence(maps, a2a._presence_triples(a2a.list_events(room=a2a.ROOM_PRESENCE), verify=False))
+            return maps
+        reference_maps = folded()
+        for rows in reference_maps["rows"].values():
+            for row in rows.values():
+                row["verdict"] = a2a._judge_row(row, {})
+        reference = a2a._derive_presence(reference_maps, trusted=True)
+        maps = folded()
+        original = a2a.host_vouches
+        original_keys = a2a.verify_keys_of
+        threads = set()
+        key_threads = set()
+        completed = []
+        original_chunk = a2a._judge_row_chunk
+
+        def vouching(host, sig, fields, keys=None):
+            threads.add(threading.get_ident())
+            return original(host, sig, fields, keys)
+
+        def chunk(rows, keys_of):
+            if rows[0]["seq"] == 1:
+                time.sleep(0.05)
+            result = original_chunk(rows, keys_of)
+            completed.append(rows[0]["seq"])
+            return result
+
+        def keys_of(host):
+            key_threads.add(threading.get_ident())
+            return original_keys(host)
+
+        with mock.patch.object(a2a, "host_vouches", side_effect=vouching), \
+                mock.patch.object(a2a, "verify_keys_of", side_effect=keys_of), \
+                mock.patch.object(a2a, "_judge_row_chunk", side_effect=chunk):
+            ordered = a2a._judge_rows(maps)
+            derived = a2a._derive_presence(maps, trusted=True)
+        self.assertNotEqual(completed[0], 1)
+        self.assertEqual([seq for seq, _ in ordered], sorted(seq for seq, _ in ordered))
+        self.assertTrue(all(row["verdict"] is True for _, row in ordered))
+        self.assertEqual(derived, reference)
+        self.assertGreater(len(threads), 1)
+        self.assertEqual(key_threads, {threading.get_ident()})
+
     def test_scoped_presence_matches_global_for_participants(self):
         self.online("alice", "bob", "mallory")
         full = a2a._presence_state_refresh()
@@ -4528,6 +4575,120 @@ class A2ATest(A2ACase):
         self.assertEqual(metadata.get("native_session"), "thread-codex-1", "the hook payload's native id reaches presence")
         self.assertEqual((metadata["deck_session"], metadata["project_id"]), (self.deck_session, self.project_id))
 
+    def queue_codex_invitation(self, recipient="bob", thread="01234567-89ab-cdef-0123-456789abcdef"):
+        self.online("alice")
+        self.presence(recipient, harness="codex", native_session=thread)
+        self.run_cli("alice", "chat", recipient, "checkpoint invitation")
+        cid = a2a.chat_events()[0]["correlation_id"]
+        with mock.patch.object(a2a, "_codex_queue", return_value=("sid", {"thread": thread, "digest": "digest"})):
+            state = a2a.courier_once({}, "hostA", False)
+        a2a.write_state(f"courier-{a2a.socket.gethostname()}.json", state)
+        return state, cid
+
+    def test_codex_post_tool_quiet_checkpoint_avoids_unread_fold(self):
+        self.online("bob")
+        with mock.patch.object(a2a, "cached_codex_hook_owner", return_value=None), \
+                mock.patch.object(a2a, "announce", side_effect=AssertionError("announced")), \
+                mock.patch.object(a2a, "unread", side_effect=AssertionError("folded")):
+            self.assertEqual(self.run_kimi_hook("bob", "post-tool", harness="codex"), ("", "", 0))
+
+    def test_codex_post_tool_delivers_queued_invitation_once_and_withdraws(self):
+        state, cid = self.queue_codex_invitation()
+        with mock.patch.object(a2a, "cached_codex_hook_owner", return_value=None):
+            out, err, code = self.run_kimi_hook("bob", "post-tool", harness="codex")
+            self.assertEqual((err, code), ("", 0))
+            notice = json.loads(out)["hookSpecificOutput"]
+            self.assertEqual(notice["hookEventName"], "PostToolUse")
+            self.assertEqual(notice["additionalContext"], a2a.CODEX_UNREAD_CHECKPOINT)
+            self.assertNotIn("checkpoint invitation", notice["additionalContext"])
+            self.assertNotIn(cid, notice["additionalContext"])
+            with mock.patch.object(a2a, "unread", side_effect=AssertionError("folded a shown event")):
+                self.assertEqual(self.run_kimi_hook("bob", "post-tool", harness="codex"), ("", "", 0))
+        with self.as_agent("bob"):
+            self.assertEqual(len(a2a.unread()), 1, "an alert is not a signed read")
+        with mock.patch.object(a2a, "_withdraw_codex", side_effect=set) as withdraw:
+            a2a.courier_once(state, "hostA", False)
+            withdraw.assert_not_called()
+            self.run_cli("bob", "read", cid)
+            a2a.courier_once(state, "hostA", False)
+        self.assertEqual(list(withdraw.call_args.args[0]), ["sid"])
+
+    def test_codex_post_tool_manual_read_withdraws_without_duplicate(self):
+        state, cid = self.queue_codex_invitation()
+        self.run_cli("bob", "read", cid)
+        with mock.patch.object(a2a, "cached_codex_hook_owner", return_value=None):
+            self.assertEqual(self.run_kimi_hook("bob", "post-tool", harness="codex"), ("", "", 0))
+        with mock.patch.object(a2a, "_withdraw_codex", side_effect=set) as withdraw:
+            a2a.courier_once(state, "hostA", False)
+        self.assertEqual(list(withdraw.call_args.args[0]), ["sid"])
+
+    def test_codex_post_tool_failed_output_keeps_alert_and_queue_fallback(self):
+        state, cid = self.queue_codex_invitation()
+        with mock.patch.object(a2a, "cached_codex_hook_owner", return_value=None), \
+                mock.patch.object(a2a, "print", side_effect=BrokenPipeError):
+            with self.assertRaises(BrokenPipeError):
+                self.run_kimi_hook("bob", "post-tool", harness="codex")
+        with self.as_agent("bob"):
+            self.assertEqual(len(a2a.unread()), 1)
+        with mock.patch.object(a2a, "cached_codex_hook_owner", return_value=None):
+            out, err, code = self.run_kimi_hook("bob", "post-tool", harness="codex")
+        self.assertEqual((err, code), ("", 0))
+        self.assertEqual(json.loads(out)["hookSpecificOutput"]["additionalContext"], a2a.CODEX_UNREAD_CHECKPOINT)
+
+    def test_codex_post_tool_closed_pipe_does_not_consume_alert(self):
+        state, cid = self.queue_codex_invitation()
+        script = (
+            "import os,sys;sys.path.insert(0,os.environ['A2A_MODULE_DIR']);import a2a;"
+            "a2a.cached_codex_hook_owner=lambda payload: None;"
+            "a2a._checkpoint_hint=lambda: True;"
+            "a2a.pending_nudge=lambda harness,include_delivered=False,nudge_file='nudges.json': ([{'id':'checkpoint-event'}],'',{});"
+            "a2a.main(['hook','post-tool','--harness','codex'])"
+        )
+        env = dict(os.environ, A2A_STATE_DIR=self.tmp.name, A2A_MODULE_DIR=str(Path(a2a.__file__).parent),
+                   A2A_HANDLE="bob", A2A_NO_COURIER="1")
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        try:
+            failure = subprocess.run([sys.executable, "-c", script], env=env, input="", text=True,
+                                     stdout=write_fd, stderr=subprocess.PIPE, timeout=10)
+        finally:
+            os.close(write_fd)
+        self.assertNotEqual(failure.returncode, 0)
+        self.assertFalse((a2a.STATE_DIR / "codex-nudges-bob.json").exists())
+        with self.as_agent("bob"):
+            self.assertEqual(len(a2a.unread()), 1)
+        self.assertTrue(state["nudgable"])
+        success = subprocess.run([sys.executable, "-c", script], env=env, input="", text=True,
+                                 capture_output=True, timeout=10)
+        self.assertEqual(success.returncode, 0, success.stderr)
+        notice = json.loads(success.stdout)["hookSpecificOutput"]
+        self.assertEqual(notice["additionalContext"], a2a.CODEX_UNREAD_CHECKPOINT)
+        self.assertTrue((a2a.STATE_DIR / "codex-nudges-bob.json").exists())
+
+    def test_codex_post_tool_uses_the_resolved_owner_identity(self):
+        state, cid = self.queue_codex_invitation("custom-codex")
+        with mock.patch.object(a2a, "cached_codex_hook_owner", return_value={"handle": "custom-codex"}):
+            out, err, code = self.run_kimi_hook("daemon-handle", "post-tool", harness="codex")
+        self.assertEqual((err, code), ("", 0))
+        self.assertEqual(json.loads(out)["hookSpecificOutput"]["additionalContext"], a2a.CODEX_UNREAD_CHECKPOINT)
+        with self.as_agent("custom-codex"):
+            self.assertEqual(len(a2a.unread()), 1)
+
+    def test_codex_post_tool_dedup_is_scoped_per_recipient(self):
+        self.queue_codex_invitation("bob")
+        with mock.patch.object(a2a, "cached_codex_hook_owner", return_value=None):
+            bob_out, _, _ = self.run_kimi_hook("bob", "post-tool", harness="codex")
+        self.queue_codex_invitation("carol", "11234567-89ab-cdef-0123-456789abcdef")
+        with mock.patch.object(a2a, "cached_codex_hook_owner", return_value=None):
+            carol_out, _, _ = self.run_kimi_hook("carol", "post-tool", harness="codex")
+        for out in (bob_out, carol_out):
+            self.assertEqual(json.loads(out)["hookSpecificOutput"]["additionalContext"], a2a.CODEX_UNREAD_CHECKPOINT)
+        with self.as_agent("bob"):
+            self.assertEqual(len(a2a.unread()), 1)
+        with self.as_agent("carol"):
+            self.assertEqual(len(a2a.unread()), 1)
+        self.assertFalse((a2a.STATE_DIR / "nudges.json").exists())
+
     def scan_codex_pane(self, cmdline, env=None, include_process_details=False, cwd="/pane"):
         env = env if env is not None else {"NOISEDECK_SESSION_ID": self.deck_session, "NOISEDECK_PROJECT_ID": self.project_id}
         with mock.patch.object(a2a.os.path, "exists", return_value=True), \
@@ -6821,6 +6982,12 @@ class HostKeyTest(A2ACase):
 
 
 
+def _without_waiting(document: dict) -> dict:
+    """A ledger without the one field that keeps counting: how long an
+    undelivered invitation has waited."""
+    return {**document, "chats": [{k: v for k, v in chat.items() if k != "waiting_s"} for chat in document["chats"]]}
+
+
 @unittest.skipUnless(HAVE_NACL, "PyNaCl is not installed for this interpreter")
 class SealedBodyTest(A2ACase):
     """Every chat body is a box; only the two hosts in the chat can open it."""
@@ -7015,6 +7182,135 @@ class SealedBodyTest(A2ACase):
         self.assertIsNone(a2a.all_chats()[cid]["closed_by"])
         with self.state_b, self.host_b:
             self.assertNotEqual(a2a.all_chats()[cid]["state"], "closed")
+
+    def test_a_reader_folds_only_the_chats_that_name_it(self):
+        """A reader's cost is its own chats: its fold opens every chat with
+        an event naming it, whole, and no other; what it keeps, in its
+        ledger and its inbox, is what a whole-room fold keeps for those."""
+        self.online("alice", "bob", "carol", "dave")
+        self.run_cli("alice", "chat", "bob", "for bob")
+        self.run_cli("carol", "chat", "dave", "not for bob")
+        theirs = a2a.chat_events()[-1]["correlation_id"]
+        self.run_cli("carol", "reply", theirs, "still not for bob")
+        self.run_cli("carol", "chat", "bob", "for bob too")
+        whole = a2a.all_chats()
+        self.assertEqual(len(whole), 3, "the whole-room fold still judges every chat")
+        mine = [cid for cid, st in whole.items() if "bob" in st["members"]]
+        self.assertEqual(len(mine), 2)
+        with self.as_agent("bob"), mock.patch.object(a2a, "open_inner", wraps=a2a.open_inner) as opened:
+            chats = a2a.my_chats()
+        self.assertEqual({cid: whole[cid] for cid in mine}, chats)
+        self.assertEqual(sorted(call.args[0]["id"] for call in opened.call_args_list),
+                         sorted(e["id"] for cid in mine for e in a2a.chat_events(cid)),
+                         "every event of Bob's chats, and not one of the chat that is not his")
+        with self.as_agent("bob"):
+            unread = [e["id"] for e in a2a.unread()]
+        ledger = json.loads(self.run_cli("bob", "ledger", "--compact"))
+        self.assertEqual(sorted(chat["id"] for chat in ledger["chats"]), sorted(mine))
+        with mock.patch.object(a2a, "chat_scope", return_value=set(whole)), self.as_agent("bob"):
+            self.assertEqual(_without_waiting(json.loads(self.run_cli("bob", "ledger", "--compact"))), _without_waiting(ledger),
+                             "the export is the whole-room fold's, chat for chat")
+            self.assertEqual([e["id"] for e in a2a.unread()], unread)
+        for handle in ("alice", "bob", "carol", "dave", "erin"):
+            with self.as_agent(handle):
+                self.assertEqual(a2a.my_chats(), {cid: st for cid, st in whole.items() if handle in st["members"]}, handle)
+
+    def test_a_chat_is_opened_whole_from_the_first_event_that_names_the_reader(self):
+        """A member added by a join is named by that join alone: the chat is
+        the reader's from then on, and its whole history is opened."""
+        self.online("alice", "bob", "carol")
+        self.run_cli("alice", "chat", "bob", "before carol")
+        cid = a2a.chat_events()[0]["correlation_id"]
+        self.run_cli("alice", "reply", cid, "still before")
+        self.run_cli("alice", "add", cid, "carol")
+        self.run_cli("alice", "reply", cid, "after")
+        with self.as_agent("carol"), mock.patch.object(a2a, "open_inner", wraps=a2a.open_inner) as opened:
+            chats = a2a.my_chats()
+        self.assertEqual({cid: a2a.all_chats()[cid]}, chats, "a new member keeps the prior context")
+        self.assertEqual(opened.call_count, len(a2a.chat_events(cid)))
+
+    def test_a_chat_that_merely_claims_the_reader_is_opened_and_still_folds_nothing(self):
+        """The names a scope reads are the outer copies, verified by nothing
+        yet, so it errs toward opening: a chat that claims the reader is
+        opened, found unreadable and reported, as it always was, and a chat
+        that names nobody the reader is is not opened at all."""
+        self.online("alice", "bob", "carol", "dave", "erin")
+        self.run_cli("alice", "chat", "erin", "never names bob")
+        self.run_cli("carol", "chat", "dave", "claims bob")
+        claimed = [x for x in self.ls.events if x["type"] == "chat.invite"][1]
+        claimed["metadata"] = dict(claimed["metadata"], members=["carol", "dave", "bob"])
+        with self.as_agent("bob"), mock.patch.object(a2a, "open_inner", wraps=a2a.open_inner) as opened:
+            self.assertEqual(a2a.my_chats(), {})
+            reported = a2a.unreadable_events(None, a2a.my_chats())
+        self.assertEqual([u["id"] for u in reported], [claimed["id"]], "a damaged first contact is not a silence")
+        self.assertEqual({call.args[0]["id"] for call in opened.call_args_list}, {claimed["id"]})
+
+    def test_a_reader_holds_its_own_unverified_events_and_passes_everyone_elses(self):
+        """What cannot be mine is not held: this handle's cursors wait
+        behind an unverified event of its own and start no hold on one of
+        a chat that cannot be its, wherever each sits in the room."""
+        self.online("alice", "bob", "carol", "dave")
+        self.run_cli("carol", "chat", "dave", "theirs")
+        theirs = a2a.chat_events()[-1]["correlation_id"]
+        with self.as_agent("mallory"):
+            theirs_junk = a2a.append("chat.message", a2a.ROOM_CHAT, to=theirs, correlation_id=theirs, body="x", status="open")
+        self.run_cli("alice", "chat", "bob", "mine")
+        cid = a2a.chat_events()[-1]["correlation_id"]
+        self.run_cli("bob", "reply", cid, "yours")
+        reply = a2a.chat_events(cid)[-1]["id"]
+        with self.as_agent("mallory"):
+            mine_junk = a2a.append("chat.message", a2a.ROOM_CHAT, to="alice", correlation_id=cid, body="x", status="open")
+        with self.as_agent("alice"):
+            for event in a2a.addressed_to_me(a2a.chat_events(cid)):
+                a2a.ack(event, status="applied")
+            a2a.advance_cursor()
+            cursors = [a2a.read_state(name).get("cursor") for name in (a2a.observation_cursor_name(), a2a.inbox_cursor_name())]
+            reported = [u["id"] for u in a2a.unreadable_events(None, a2a.my_chats())]
+        held = a2a._read_first_seen_unverified()
+        self.assertIn(f"alice|{mine_junk['id']}", held)
+        self.assertNotIn(f"alice|{theirs_junk['id']}", held, "no hold starts on a chat that cannot be Alice's")
+        self.assertEqual(cursors, [reply, reply], "past theirs, behind mine")
+        self.assertEqual(reported, [mine_junk["id"]])
+
+    def test_a_hold_a_reader_started_on_another_chat_is_kept_until_it_runs_out(self):
+        """A chat a reader asks to see is opened for that read, member or
+        not, so its damaged rows are reported as always; the hold that
+        starts is this handle's, and its cursors wait behind it as behind
+        any hold, then pass it for good."""
+        self.online("alice", "bob", "carol", "dave")
+        self.run_cli("alice", "chat", "bob", "mine")
+        self.run_cli("carol", "chat", "dave", "theirs")
+        theirs = a2a.chat_events()[-1]["correlation_id"]
+        opener = a2a.chat_events()[-1]["id"]
+        with self.as_agent("mallory"):
+            junk = a2a.append("chat.message", a2a.ROOM_CHAT, to=theirs, correlation_id=theirs, body="x", status="open")
+        with self.as_agent("alice"):
+            self.assertEqual([u["id"] for u in a2a.unreadable_events(theirs)], [junk["id"]], "a chat Alice reads is opened for that read")
+            a2a.advance_cursor()
+            self.assertEqual(a2a.read_state(a2a.observation_cursor_name()).get("cursor"), opener, "her cursor waits behind the hold she started")
+            with mock.patch.object(a2a.time, "time", return_value=time.time() + a2a.HOLD_S + 1):
+                a2a.advance_cursor()
+            self.assertEqual(a2a.read_state(a2a.observation_cursor_name()).get("cursor"), junk["id"], "and passes it once it has run out")
+
+    def test_a_chat_recorded_before_sealing_keeps_its_own_order_whatever_sits_beside_it(self):
+        """Where a chat's sealed continuation lands among its recorded
+        plaintext is that chat's own fact: a sealed chat beside it cannot
+        move the continuation ahead of the invitation, and a reader's fold
+        agrees with the whole room's."""
+        self.online("alice", "bob", "carol", "dave")
+        base = time.time()
+        with mock.patch.object(a2a.time, "time", return_value=base + 10):
+            self.run_cli("carol", "chat", "dave", "beside")
+        cid = self.legacy_chat("alice", "bob", cid="chat-mixed")
+        with mock.patch.object(a2a.time, "time", return_value=base + 5), self.as_agent("alice"):
+            a2a._send(cid, "after sealing")
+        self.assertEqual([e["type"] for e in self.ls.events if e["type"] in a2a.CHAT_TYPES][:3], ["chat.invite", "chat.invite", "chat.message"])
+        whole = a2a.all_chats()[cid]
+        self.assertEqual(whole["messages"], 1, "the continuation follows the invitation that opens the chat")
+        with self.as_agent("bob"):
+            self.assertEqual({cid: whole}, a2a.my_chats(), "a reader's fold is the whole room's for its own chat")
+        book = json.loads(self.run_cli("bob", "ledger", "--compact"))
+        self.assertEqual([row["text"] for chat in book["chats"] if chat["id"] == cid for row in chat["rows"]], ["hi", "after sealing"])
 
     def test_the_same_box_under_another_relay_id_is_not_a_second_event(self):
         self.two_hosts()
@@ -7557,6 +7853,50 @@ class SealedAuthorityTest(A2ACase):
         with self.as_agent("alice"):
             self.assertEqual([e["id"] for e in a2a.unread()], [invite["id"]], "verification settles the held event")
 
+    def test_an_invitation_that_arrives_after_the_fold_is_still_held_and_delivered(self):
+        """The walk judges the events it lists, not the fold's older listing
+        alone: a remote invitation the fold has not listed yet is the
+        reader's by its own name, so it is held while its key is still on
+        the way and delivered once the key arrives."""
+        self.two_hosts()
+        with self.state_b, self.host_b:
+            self.run_cli("far", "chat", "alice", "arrived after the fold")
+        invite = next(e for e in self.ls.events if e["type"] == "chat.invite")
+        self.ls.events.remove(invite)  # written, not yet replicated to this host
+        hidden = self.hide(lambda e: not (e["type"] == "key.announce" and a2a.metadata_of(e).get("host") == "hostB"))
+        with self.as_agent("alice"):
+            a2a.snapshot_events()
+            a2a.my_chats()  # the fold's listing is taken here, and held for the process
+            self.ls.events.append(invite)  # it arrives
+            try:
+                a2a.advance_cursor()
+            finally:
+                a2a.release_events()
+            held = a2a._read_first_seen_unverified()
+        self.assertIn(f"alice|{invite['id']}", held, "an arrival the fold has not seen is held by the walk, not passed")
+        self.restore(hidden)
+        with self.as_agent("alice"):
+            self.assertEqual([e["id"] for e in a2a.unread()], [invite["id"]], "delivered once it verifies")
+
+    def test_a_message_listed_before_its_invitation_waits_for_it(self):
+        """Nothing names the reader in that chat yet, and nothing says it
+        cannot come to: with no invitation in sight its message is held, as
+        a whole-room walk holds it, and delivered when the invitation lands."""
+        self.online("alice", "bob", "carol")
+        self.run_cli("alice", "chat", "bob,carol", "hello")
+        cid = a2a.chat_events()[0]["correlation_id"]
+        with self.as_agent("alice"):
+            message = a2a._send(cid, "to the room")  # a room's message is addressed to the chat, so it names no member
+        invite = next(e for e in self.ls.events if e["type"] == "chat.invite")
+        hidden = self.hide(lambda e: e is not invite)
+        with self.as_agent("bob"):
+            a2a.advance_cursor()
+            self.assertIn(f"bob|{message['id']}", a2a._read_first_seen_unverified(), "an orphan message is held, not passed as another's")
+            self.assertEqual(a2a.unread(), [])
+        self.restore(hidden)
+        with self.as_agent("bob"):
+            self.assertEqual([e["id"] for e in a2a.unread()], [invite["id"], message["id"]])
+
     def test_the_observation_hold_does_not_depend_on_created_at(self):
         old = {"id": "old-event", "created_at": "2000-01-01T00:00:00Z"}
         with mock.patch.object(a2a.time, "time", return_value=100.0):
@@ -7603,7 +7943,7 @@ class SealedAuthorityTest(A2ACase):
         for failure in ("none", "interrupt", "obs-write", "inbox-write"):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as state, \
                     mock.patch.multiple(a2a, STATE_DIR=Path(state), _paged_events_relaxed=page,
-                                        verified_chats=lambda: ([rows[0], *rows[2:]], {}, {}),
+                                        verified_chats=lambda *_args, **_kwargs: ([rows[0], *rows[2:]], {}, {}),
                                         my_chats=lambda: {"chat-t": {"routes": {i: ["alice"] for i in names if i != "expired"}, "left": []}},
                                         seen_ids=lambda **_kwargs: {"old", "acked"}), self.as_agent("alice"):
                 a2a._FIRST_SEEN_UNVERIFIED = None
@@ -8528,6 +8868,37 @@ class SealedAuthorityTest(A2ACase):
         damaged["body"] = "AAAA" + damaged["body"][4:]
         a2a.write_state(a2a.inbox_cursor_name(), {"version": a2a.INBOX_CURSOR_VERSION, "cursor": "evt_reset_missing"})
         self.assertIn(damaged["id"], [u["id"] for u in a2a.unreadable_events()], "a reset relay rescans instead of losing the error view")
+
+    def test_a_cold_read_asks_the_relay_for_no_presence_listing_per_handle(self):
+        """A box this host sealed places its own writer, so a room sealed on
+        this host needs no presence to fold: a fresh host's first status and
+        inbox make no presence listing per handle at all. A ledger asks for
+        the harnesses of its own chats' members alone, one listing each, and
+        never for the other handles the room names. Each returns what a warm
+        host returns."""
+        peers = [f"agent-{index:02d}" for index in range(12)]
+        self.online(*peers, "alice", "bob")
+        for index, peer in enumerate(peers):
+            self.run_cli(peer, "chat", "bob" if index % 2 else f"agent-{(index + 1) % 12:02d}", f"room {index}")
+        warm = json.loads(self.run_cli("bob", "ledger", "--compact"))
+        self.assertEqual(len(warm["chats"]), 6)
+        for argv in (("status",), ("ledger", "--compact"), ("inbox", "--peek", "--json")):
+            with self.subTest(command=argv[0]), tempfile.TemporaryDirectory() as state, mock.patch.object(a2a, "STATE_DIR", Path(state)):
+                a2a._HOSTS_CACHE.update(at=0.0, hosts={}, auth={})
+                a2a._PRESENCE_STATE_MEMO.update(derived=None, at=0.0)
+                before = len(self.ls.listings)
+                out = self.run_cli("bob", *argv)
+                asked = {args["writer"] for args in self.ls.listings[before:] if args.get("room") == a2a.ROOM_PRESENCE and args.get("writer")}
+                if argv[0] == "ledger":
+                    members = {member for chat in warm["chats"] for member in chat["members"]}
+                    self.assertTrue(asked <= members, f"presence is asked for the ledger's own members alone, not {sorted(asked - members)}")
+                else:
+                    self.assertEqual(asked, set(), "no presence listing per handle in the room")
+                if argv[0] == "ledger":
+                    self.assertEqual(_without_waiting(json.loads(out)), _without_waiting(warm))
+                    self.assertEqual({h for chat in warm["chats"] for h in chat["harnesses"].values()}, {"codex"})
+                elif argv[0] == "status":
+                    self.assertEqual(out, self.run_cli("bob", "status"))
 
     def test_member_ledger_has_no_per_chat_relay_fan_out(self):
         cids = [self.legacy_chat("alice", "bob", cid=f"chat-member-{i:02d}") for i in range(30)]
@@ -10418,6 +10789,126 @@ class IndexAgreementTest(A2ACase):
 
 
 class VerifiedLifecycleTest(A2ACase):
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_advance_checks_the_latest_chat_tip_after_publication(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "first page")
+        self.run_cli("alice", "verify", "--once")
+        original = a2a._indexed_ledger
+        arrived = False
+
+        def arrive_after_save(*args, **kwargs):
+            nonlocal arrived
+            result = original(*args, **kwargs)
+            if not arrived:
+                self.append_chat("bob", "chat.message", a2a.chat_events()[0]["correlation_id"], body="after save")
+                arrived = True
+            return result
+
+        with mock.patch.object(a2a, "_indexed_ledger", side_effect=arrive_after_save):
+            status = json.loads(self.run_cli("alice", "verify", "--once"))
+        self.assertFalse(status["ready"], status)
+        self.assertEqual(status["source_tip"], self.ls.events[-1]["id"])
+        self.run_cli("alice", "verify", "--once")
+        self.assertIn("after save", self.run_cli("alice", "ledger", "--recent", "2", "--require-verified", "--compact"))
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_follow_serves_a_complete_cut_when_presence_moves_during_every_fold(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "first page")
+        self.run_cli("alice", "verify", "--once")
+        original = a2a._indexed_ledger
+        observed = []
+
+        def another_arrival(*args, **kwargs):
+            self.presence("unrelated")
+            with mock.patch.dict(a2a._PRESENCE_STATE_MEMO):
+                observed.append(a2a._verified_projection_status(snapshot=True)["ready"])
+            return original(*args, **kwargs)
+
+        self.presence("unrelated")
+        for _ in range(3):
+            cut = self.ls.events[-1]["id"]
+            with mock.patch.object(a2a, "_indexed_ledger", side_effect=another_arrival):
+                status = json.loads(self.run_cli("alice", "verify", "--once"))
+            self.assertFalse(status["ready"])  # latest source is already ahead
+            snapshot = a2a._verified_projection_status(snapshot=True)
+            self.assertTrue(snapshot["ready"])
+            self.assertEqual(snapshot["epoch"]["presence_tip"], cut)
+            page = json.loads(self.run_cli("alice", "ledger", "--recent", "1", "--require-verified", "--compact"))
+            self.assertEqual(page["chats"][0]["rows"][0]["text"], "first page")
+        self.assertEqual(observed, [True] * 3)
+        self.assertTrue(json.loads(self.run_cli("alice", "verify", "--once"))["ready"])
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_staged_presence_never_rewinds_a_concurrent_ordinary_refresh(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "first page")
+        self.run_cli("alice", "verify", "--once")
+        self.presence("second")
+        original = a2a._indexed_ledger
+        live = a2a._state_path("presence-state.json")
+
+        def refresh_live(*args, **kwargs):
+            self.presence("third")
+            with mock.patch.dict(a2a._PRESENCE_STATE_MEMO, derived=None):
+                a2a._presence_state_refresh()
+            return original(*args, **kwargs)
+
+        with mock.patch.object(a2a, "_indexed_ledger", side_effect=refresh_live):
+            self.assertFalse(json.loads(self.run_cli("alice", "verify", "--once"))["ready"])
+        self.assertEqual(a2a._presence_state_read(live)["tip"]["id"], self.ls.events[-1]["id"])
+        self.assertFalse(a2a._verified_projection_status(snapshot=True)["ready"])
+        self.assertTrue(json.loads(self.run_cli("alice", "verify", "--once"))["ready"])
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_interrupted_fold_keeps_the_previous_presence_readable(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "first page")
+        self.run_cli("alice", "verify", "--once")
+        before = a2a._require_verified_projection()
+        self.presence("unrelated")
+        with mock.patch.object(a2a, "_indexed_ledger", side_effect=InterruptedError), self.assertRaises(SystemExit):
+            self.run_cli("alice", "verify", "--once")
+        self.assertEqual(a2a._require_verified_projection(), before)
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_required_page_excludes_publication_only_during_construction(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "first page")
+        self.run_cli("alice", "verify", "--once")
+        original = a2a._indexed_required_document
+
+        def build(*args):
+            with self.assertRaises(BlockingIOError):
+                a2a.fcntl.flock(writer, a2a.fcntl.LOCK_EX | a2a.fcntl.LOCK_NB)
+            return original(*args)
+
+        with a2a._state_path("verified-publish.lock").open("a") as writer, \
+                mock.patch.object(a2a, "_indexed_required_document", side_effect=build) as guarded:
+            self.run_cli("alice", "ledger", "--recent", "1", "--require-verified", "--compact")
+            guarded.assert_called_once()
+            a2a.fcntl.flock(writer, a2a.fcntl.LOCK_EX | a2a.fcntl.LOCK_NB)
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_failed_staging_cannot_commit_a_new_placement_with_an_old_tip(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "first page")
+        self.run_cli("alice", "verify", "--once")
+        before = a2a._require_verified_projection()
+        self.presence("unrelated")
+        replace = Path.replace
+
+        def fail_write(source, target):
+            if target.name == "presence-state.json":
+                raise OSError("out of space")
+            return replace(source, target)
+
+        with mock.patch.object(Path, "replace", fail_write), self.assertRaises(SystemExit) as failure:
+            self.run_cli("alice", "verify", "--once")
+        self.assertEqual(failure.exception.code, 75)
+        self.assertEqual(a2a._require_verified_projection(), before)
+
     def test_checkpoint_reads_verify_parallel_pages_at_one_cut(self):
         events = [self.ls._append({"type": "chat.message", "stream": a2a.STREAM, "room": a2a.ROOM_CHAT,
                                    "from_agent": "alice", "body": f"row {index}"})
@@ -10455,6 +10946,15 @@ class VerifiedLifecycleTest(A2ACase):
         self.assertEqual(actual, self.ls.events)
         self.assertEqual(actual[0]["body"], "edited at the same tip")
         self.assertEqual(tip, self.ls.events[-1]["id"])
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_second_index_read_does_not_reopen_guard_transaction(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "first page")
+        self.run_cli("alice", "verify", "--once")
+        with mock.patch.object(a2a, "_plain_ledger_index", side_effect=AssertionError("fell back to the plain fold")):
+            document = json.loads(self.run_cli("alice", "ledger", "--index", "--compact"))
+        self.assertEqual(len(document["chats"]), 1)
 
     @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
     def test_checkpoint_proof_avoids_history_listings(self):
@@ -10579,6 +11079,21 @@ class VerifiedLifecycleTest(A2ACase):
                     self.assertEqual(self.ls.listings, [], arguments)
                     if "--recent" in arguments:
                         self.assertEqual(page["chats"][0]["rows"][0]["text"], "activate")
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_transient_sidecar_disappearance_does_not_fail_status(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "first page")
+        self.run_cli("alice", "verify", "--once")
+        original = Path.lstat
+
+        def disappearing_sidecar(self):
+            if self.name.endswith("-shm"):
+                raise FileNotFoundError
+            return original(self)
+
+        with mock.patch.object(Path, "lstat", side_effect=disappearing_sidecar, autospec=True):
+            self.assertTrue(json.loads(self.run_cli("alice", "verify", "--status"))["ready"])
 
     @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
     def test_status_does_not_create_a_projection(self):
@@ -10912,6 +11427,97 @@ class VerifiedLifecycleTest(A2ACase):
         self.assertNotIn(b"verified text", a2a._state_path("verified-index.sqlite3").read_bytes())
 
     @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_advance_reuses_the_staged_presence_document(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "verified text")
+        with mock.patch.object(a2a, "_presence_state_read", wraps=a2a._presence_state_read) as read:
+            self.assertTrue(json.loads(self.run_cli("alice", "verify", "--once"))["ready"])
+        self.assertEqual(read.call_count, 2, "initial status and staged refresh read the document; final writer status reuses it")
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_cold_verified_writer_opens_and_commits_schema_once(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "verified text")
+        original = a2a.sqlite3.connect
+        connections = []
+
+        def connect(*args, **kwargs):
+            record = {"read_only": str(args[0]).endswith("?mode=ro"), "begin": 0, "commit": 0, "schema_commit": 0}
+            class RecordingConnection(a2a.sqlite3.Connection):
+                def execute(self, sql, *parameters):
+                    record["begin"] += sql in ("BEGIN", "BEGIN IMMEDIATE")
+                    return super().execute(sql, *parameters)
+                def commit(self):
+                    if not record["schema_commit"]:
+                        record["schema_commit"] = self.execute("SELECT count(*) FROM sqlite_schema").fetchone()[0]
+                    record["commit"] += 1
+                    return super().commit()
+            connections.append(record)
+            return original(*args, factory=RecordingConnection, **kwargs)
+
+        with mock.patch.object(a2a.sqlite3, "connect", side_effect=connect):
+            self.assertTrue(json.loads(self.run_cli("alice", "verify", "--once"))["ready"])
+        writers = [record for record in connections if not record["read_only"]]
+        self.assertEqual(len(writers), 1)
+        self.assertEqual(writers[0]["begin"], 1)
+        self.assertEqual(writers[0]["schema_commit"], 35)
+        db = a2a.sqlite3.connect(a2a._state_path("verified-index.sqlite3"))
+        self.assertEqual(db.execute("SELECT count(*) FROM sqlite_schema").fetchone()[0], 35)
+        self.assertEqual(db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+        self.assertEqual(db.execute("SELECT mutations FROM projection_guard WHERE id = 1").fetchone()[0], 0)
+        db.close()
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_locked_verified_index_waits_without_resetting(self):
+        index = a2a._VerifiedIndex()
+        with index.db:
+            index.db.execute("UPDATE projection_guard SET mutations = 0 WHERE id = 1")
+        inode = index.path.stat().st_ino
+        index.close()
+        started = threading.Event()
+
+        def contend():
+            db = a2a.sqlite3.connect(a2a._state_path("verified-index.sqlite3"))
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("UPDATE projection_guard SET mutations = 7 WHERE id = 1")
+            started.set()
+            time.sleep(0.35)
+            db.commit()
+            db.close()
+
+        thread = threading.Thread(target=contend)
+        thread.start()
+        self.assertTrue(started.wait(2))
+        before = time.monotonic()
+        index = a2a._VerifiedIndex()
+        elapsed = time.monotonic() - before
+        thread.join()
+        self.assertGreaterEqual(elapsed, 0.25)
+        self.assertEqual(index.path.stat().st_ino, inode)
+        self.assertFalse(index.fresh)
+        self.assertEqual(index.projection_mutations(), 7)
+        index.close()
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_lock_errors_fail_closed_without_resetting(self):
+        index = a2a._VerifiedIndex()
+        index.close()
+        path = a2a._state_path("verified-index.sqlite3")
+        with mock.patch.object(a2a._VerifiedIndex, "reset") as reset, \
+                mock.patch.object(a2a.sqlite3, "connect", side_effect=a2a.sqlite3.OperationalError("database is locked")):
+            with self.assertRaises(a2a.sqlite3.OperationalError):
+                a2a._VerifiedIndex()
+            reset.assert_not_called()
+        self.assertTrue(path.exists())
+        with mock.patch.object(a2a._VerifiedIndex, "reset") as reset, \
+                mock.patch.object(a2a._VerifiedIndex, "_open", side_effect=a2a.sqlite3.OperationalError("database table is locked")):
+            with self.assertRaises(SystemExit) as failure:
+                a2a._indexed_ledger("alice")
+            self.assertEqual(failure.exception.code, 75)
+            reset.assert_not_called()
+        self.assertTrue(path.exists())
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
     def test_require_verified_refuses_cold_projection_without_output(self):
         self.online("alice", "bob")
         self.run_cli("alice", "chat", "bob", "not ready")
@@ -11030,6 +11636,53 @@ class VerifiedLifecycleTest(A2ACase):
         self.assertEqual(after_revision["agent_revision"], before_revision["agent_revision"])
 
     @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_verify_profile_is_opt_in_and_machine_readable(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "first page")
+        with redirect_stderr(io.StringIO()) as quiet, redirect_stdout(io.StringIO()) as quiet_stdout:
+            quiet_once = self.run_cli("alice", "verify", "--once")
+            quiet_status = self.run_cli("alice", "verify", "--status")
+        self.assertEqual(quiet.getvalue(), "")
+        with mock.patch.dict(os.environ, {"A2A_VERIFY_PROFILE": "1"}):
+            with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
+                self.assertEqual(self.run_cli("alice", "verify", "--status"), quiet_status)
+                self.assertEqual(self.run_cli("alice", "verify", "--once"), quiet_once)
+        self.assertEqual(quiet_stdout.getvalue(), "")
+        self.run_cli("bob", "reply", a2a.chat_events()[0]["correlation_id"], "second page")
+        with mock.patch.dict(os.environ, {"A2A_VERIFY_PROFILE": "1"}):
+            with redirect_stderr(io.StringIO()) as profiled:
+                self.run_cli("alice", "verify", "--once")
+        rows = [json.loads(line) for line in profiled.getvalue().splitlines()]
+        self.assertTrue(rows)
+        self.assertTrue(all(set(row) == {"verify_phase", "seconds"} for row in rows), rows)
+        self.assertTrue(all(isinstance(row["seconds"], (int, float)) and row["seconds"] >= 0 for row in rows), rows)
+        phases = {row["verify_phase"] for row in rows}
+        self.assertIn("projection_status", phases)
+        self.assertIn("advance", phases)
+        self.assertIn("indexed_writer_append", phases)
+        self.assertIn("save_appends", phases)
+        self.assertIn("presence_state_refresh", phases)
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_advance_reuses_checkpoint_proofs_built_during_write(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "first page")
+        self.run_cli("alice", "verify", "--once")
+        self.run_cli("bob", "reply", a2a.chat_events()[0]["correlation_id"], "second page")
+        original = a2a._checkpoint_many
+        reads = []
+
+        def tracked(scopes, rebuild=False):
+            if not rebuild:
+                reads.append(scopes)
+            return original(scopes, rebuild)
+
+        with mock.patch.object(a2a, "_checkpoint_many", side_effect=tracked):
+            ready = json.loads(self.run_cli("alice", "verify", "--once"))
+        self.assertTrue(ready["ready"], ready)
+        self.assertEqual(len(reads), 1, reads)
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
     def test_updater_advances_presence_without_rebuilding_append_only_history(self):
         self.online("alice", "bob")
         self.run_cli("alice", "chat", "bob", "first page")
@@ -11040,6 +11693,362 @@ class VerifiedLifecycleTest(A2ACase):
         self.assertTrue(stored.call_args_list)
         self.assertFalse(any(call.kwargs.get("replace") for call in stored.call_args_list))
         self.assertTrue(json.loads(self.run_cli("alice", "verify", "--status"))["ready"])
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_updater_hashes_only_new_chat_rows_for_presence(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "first page")
+        self.run_cli("alice", "verify", "--once")
+        index = a2a._VerifiedIndex(read_only=True)
+        try:
+            digest = index.meta("source_digest")
+            count = index.meta("source_count")
+        finally:
+            index.close()
+        self.presence("carol")
+        self.run_cli("alice", "verify", "--once")
+        self.presence("dave")
+        with mock.patch.object(a2a, "_indexed_advance", wraps=a2a._indexed_advance) as advanced:
+            self.run_cli("alice", "verify", "--once")
+        chat_calls = [call for call in advanced.call_args_list
+                      if call.args[0] and all(event.get("room") == a2a.ROOM_CHAT for event in call.args[0])]
+        self.assertEqual(chat_calls, [])
+        empty_chat_calls = [call for call in advanced.call_args_list if not call.args[0]]
+        self.assertTrue(any(call.args[1:3] == (digest, count) for call in empty_chat_calls), advanced.call_args_list)
+        self.run_cli("bob", "reply", a2a.chat_events()[0]["correlation_id"], "second page")
+        with mock.patch.object(a2a, "_indexed_advance", wraps=a2a._indexed_advance) as advanced, \
+                mock.patch.object(a2a._VerifiedIndex, "entry", side_effect=AssertionError("loaded a full chat record")), \
+                mock.patch.object(a2a._VerifiedIndex, "save", side_effect=AssertionError("rewrote full page rows")), \
+                mock.patch.object(a2a, "list_events", wraps=a2a.list_events) as listed:
+            self.run_cli("alice", "verify", "--once")
+        self.assertFalse(any(call.kwargs.get("room") == a2a.ROOM_CHAT for call in listed.call_args_list), listed.call_args_list)
+        chat_calls = [call for call in advanced.call_args_list
+                      if call.args[0] and all(event.get("room") == a2a.ROOM_CHAT for event in call.args[0])]
+        self.assertEqual(len(chat_calls), 2, advanced.call_args_list)
+        expected_delta = [event for event in self.ls.events if event.get("room") == a2a.ROOM_CHAT][count:]
+        self.assertTrue(all(call.args[0] == expected_delta for call in chat_calls), advanced.call_args_list)
+        self.assertTrue(any(call.args[1:3] == (digest, count) for call in chat_calls), advanced.call_args_list)
+        required = json.loads(self.run_cli("alice", "ledger", "--recent", "2", "--require-verified", "--compact"))
+        ordinary = json.loads(self.run_cli("alice", "ledger", "--recent", "2", "--compact"))
+        self.assertEqual({key: value for key, value in required.items() if key != "verified_generation"}, ordinary)
+        with a2a.mirrored_reads():
+            events = a2a.list_events(room=a2a.ROOM_CHAT)
+        index = a2a._VerifiedIndex(read_only=True)
+        try:
+            self.assertEqual(index.meta("source_digest"), a2a._indexed_digest(events))
+            self.assertEqual(index.meta("source_count"), len(events))
+            self.assertEqual(index.meta("source_checkpoints"), a2a._indexed_checkpoints(events))
+        finally:
+            index.close()
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_successive_appends_match_full_page_persistence(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "first page")
+        self.run_cli("alice", "verify", "--once")
+        cid = a2a.chat_events()[0]["correlation_id"]
+        self.run_cli("bob", "reply", cid, "second page")
+        self.run_cli("alice", "verify", "--once")
+        self.run_cli("alice", "reply", cid, "third page")
+        self.run_cli("alice", "verify", "--once")
+        index = a2a._VerifiedIndex(read_only=True)
+        try:
+            appended = index.db.execute(
+                "SELECT id, position, accepted, uncertain, row_number, document, delivery FROM chat_events ORDER BY position").fetchall()
+        finally:
+            index.close()
+        required = json.loads(self.run_cli("alice", "ledger", "--recent", "3", "--require-verified", "--compact"))
+        ordinary = json.loads(self.run_cli("alice", "ledger", "--recent", "3", "--compact"))
+        self.assertEqual({key: value for key, value in required.items() if key != "verified_generation"}, ordinary)
+        index = a2a._VerifiedIndex(read_only=True)
+        try:
+            hydrated = index.db.execute(
+                "SELECT id, position, accepted, uncertain, row_number, document, delivery FROM chat_events ORDER BY position").fetchall()
+        finally:
+            index.close()
+        self.assertEqual(appended, hydrated)
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_append_anchor_mismatch_rehydrates(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "first page")
+        self.run_cli("alice", "verify", "--once")
+        index = a2a._VerifiedIndex()
+        with index.db:
+            index.db.execute("UPDATE chat_append SET last_key = 'wrong'")
+        index.close()
+        self.run_cli("bob", "reply", a2a.chat_events()[0]["correlation_id"], "second page")
+        self.run_cli("alice", "verify", "--once")
+        required = json.loads(self.run_cli("alice", "ledger", "--recent", "2", "--require-verified", "--compact"))
+        ordinary = json.loads(self.run_cli("alice", "ledger", "--recent", "2", "--compact"))
+        self.assertEqual({key: value for key, value in required.items() if key != "verified_generation"}, ordinary)
+        index = a2a._VerifiedIndex(read_only=True)
+        try:
+            anchor = index.db.execute("SELECT last_key FROM chat_append").fetchone()
+            last = index.db.execute("SELECT document FROM chat_events ORDER BY position DESC LIMIT 1").fetchone()
+            self.assertEqual(anchor[0], json.loads(last[0])["key"])
+        finally:
+            index.close()
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_updater_rebuilds_inconsistent_source_metadata(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "first page")
+        self.run_cli("alice", "verify", "--once")
+        index = a2a._VerifiedIndex()
+        with index.db:
+            index.set_meta("source_count", 0)
+        index.close()
+        self.run_cli("bob", "reply", a2a.chat_events()[0]["correlation_id"], "second page")
+        ready = json.loads(self.run_cli("alice", "verify", "--once"))
+        self.assertTrue(ready["ready"], ready)
+        with a2a.mirrored_reads():
+            events = a2a.list_events(room=a2a.ROOM_CHAT)
+        index = a2a._VerifiedIndex(read_only=True)
+        try:
+            self.assertEqual(index.meta("source_count"), len(events))
+            self.assertEqual(index.meta("source_digest"), a2a._indexed_digest(events))
+            self.assertEqual(index.meta("source_checkpoints"), a2a._indexed_checkpoints(events))
+            self.assertEqual([event["id"] for event in index.source_events()], [event["id"] for event in events])
+        finally:
+            index.close()
+        for field, corrupted in (("source_digest", "0" * 64), ("source_checkpoints", [{}])):
+            with self.subTest(field=field):
+                index = a2a._VerifiedIndex()
+                with index.db:
+                    index.set_meta(field, corrupted)
+                index.close()
+                self.presence(f"unrelated-{field}")
+                ready = json.loads(self.run_cli("alice", "verify", "--once"))
+                self.assertTrue(ready["ready"], ready)
+                index = a2a._VerifiedIndex(read_only=True)
+                try:
+                    self.assertEqual(index.meta("source_count"), len(events))
+                    self.assertEqual(index.meta("source_digest"), a2a._indexed_digest(events))
+                    self.assertEqual(index.meta("source_checkpoints"), a2a._indexed_checkpoints(events))
+                    self.assertEqual([event["id"] for event in index.source_events()], [event["id"] for event in events])
+                finally:
+                    index.close()
+        required = json.loads(self.run_cli("alice", "ledger", "--recent", "2", "--require-verified", "--compact"))
+        ordinary = json.loads(self.run_cli("alice", "ledger", "--recent", "2", "--compact"))
+        self.assertEqual({key: value for key, value in required.items() if key != "verified_generation"}, ordinary)
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_append_applies_receipts_that_arrived_first(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "first page")
+        cid = a2a.chat_events()[0]["correlation_id"]
+        self.run_cli("alice", "reply", cid, "read target")
+        self.run_cli("alice", "reply", cid, "uncertain target")
+        messages = [event for event in self.ls.events if event["type"] == "chat.message"]
+        with self.as_agent("bob"):
+            a2a.ack(messages[0], status="applied")
+        a2a._rpc("mempalace_event_ack", {"event_id": messages[1]["id"], "from_agent": "courier@hostA", "status": "failed",
+                                         "body": a2a.ack_payload(messages[1]["id"], "courier@hostA", "failed", recipient="bob", scope=a2a.scope_of(messages[1]))})
+        receipts = self.ls.events[-2:]
+        removed = {event["id"] for event in messages + receipts}
+        self.ls.events[:] = [event for event in self.ls.events if event["id"] not in removed]
+        for event in receipts:
+            self.ls._append({key: value for key, value in event.items() if key not in ("id", "seq", "created_at")})
+        self.run_cli("alice", "verify", "--once")
+        self.run_cli("alice", "ledger", "--recent", "5", "--require-verified", "--compact")
+        for event in messages:
+            self.ls._append({key: value for key, value in event.items() if key not in ("id", "seq", "created_at")})
+        self.run_cli("alice", "verify", "--once")
+        for _ in range(2):
+            required = json.loads(self.run_cli("alice", "ledger", "--recent", "5", "--require-verified", "--compact"))
+            rows = required["chats"][0]["rows"]
+            self.assertEqual(rows[-2]["to"]["bob"], "read")
+            self.assertEqual(rows[-1]["to"]["bob"], "uncertain")
+            ordinary = json.loads(self.run_cli("alice", "ledger", "--recent", "5", "--compact"))
+            self.assertEqual({key: value for key, value in required.items() if key != "verified_generation"}, ordinary)
+            self.run_cli("alice", "verify", "--once")
+        index = a2a._VerifiedIndex(read_only=True)
+        try:
+            source_plan = index.db.execute(
+                "EXPLAIN QUERY PLAN SELECT 1 FROM source_events WHERE chat_id = ? AND verified = 1 AND scope_key = ? AND sealed_by IS ?",
+                (cid, "scope", "key")).fetchall()
+            ack_plan = index.db.execute(
+                "EXPLAIN QUERY PLAN SELECT document FROM event_acks WHERE chat_id = ? AND target_chat = ? AND target_sealed_by IS ? AND target_scope_key = ? ORDER BY position",
+                (cid, cid, "key", "scope")).fetchall()
+            pending_plan = index.db.execute("EXPLAIN QUERY PLAN SELECT 1 FROM chats WHERE pending = 1 LIMIT 1").fetchall()
+            boundary_plan = index.db.execute("EXPLAIN QUERY PLAN SELECT id FROM source_events WHERE position = 1").fetchall()
+            self.assertIn("source_scope", " ".join(row[-1] for row in source_plan))
+            self.assertIn("event_ack_scope", " ".join(row[-1] for row in ack_plan))
+            self.assertIn("chat_pending", " ".join(row[-1] for row in pending_plan))
+            self.assertNotIn("SCAN source_events", " ".join(row[-1] for row in boundary_plan))
+        finally:
+            index.close()
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_append_receipt_uses_normalized_scope_after_source_hole(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "first page")
+        cid = a2a.chat_events()[0]["correlation_id"]
+        self.run_cli("alice", "reply", cid, "middle page")
+        self.run_cli("alice", "reply", cid, "last page")
+        self.run_cli("alice", "verify", "--once")
+        index = a2a._VerifiedIndex()
+        with index.db:
+            index.db.execute("DELETE FROM source_events WHERE position = 1")
+        index.close()
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as failure:
+            self.run_cli("alice", "ledger", "--recent", "5", "--require-verified", "--compact")
+        self.assertEqual(failure.exception.code, 75)
+        self.run_cli("bob", "read", cid)
+        self.run_cli("alice", "verify", "--once")
+        required = json.loads(self.run_cli("alice", "ledger", "--recent", "5", "--require-verified", "--compact"))
+        ordinary = json.loads(self.run_cli("alice", "ledger", "--recent", "5", "--compact"))
+        self.assertEqual({key: value for key, value in required.items() if key != "verified_generation"}, ordinary)
+        self.assertTrue(all(row["to"]["bob"] == "read" for row in required["chats"][0]["rows"]))
+        index = a2a._VerifiedIndex(read_only=True)
+        try:
+            self.assertEqual(index.db.execute("SELECT COUNT(*) FROM source_events").fetchone()[0],
+                             len([event for event in self.ls.events if event["room"] == a2a.ROOM_CHAT]))
+            plan = index.db.execute(
+                "EXPLAIN QUERY PLAN SELECT event_id FROM chat_scopes WHERE chat_id = ? AND sealed_by IS ? AND scope_key = ? ORDER BY position DESC LIMIT 1",
+                (cid, "key", "scope")).fetchall()
+            self.assertIn("chat_scope_lookup", " ".join(row[-1] for row in plan))
+        finally:
+            index.close()
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_chat_scope_deletion_replays_the_projection(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "first page")
+        cid = a2a.chat_events()[0]["correlation_id"]
+        self.run_cli("alice", "reply", cid, "middle page")
+        self.run_cli("alice", "reply", cid, "last page")
+        self.run_cli("alice", "verify", "--once")
+        index = a2a._VerifiedIndex()
+        with index.db:
+            index.db.execute("DELETE FROM chat_scopes WHERE position = 1")
+        index.close()
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as failure:
+            self.run_cli("alice", "ledger", "--recent", "5", "--require-verified", "--compact")
+        self.assertEqual(failure.exception.code, 75)
+        self.run_cli("bob", "read", cid)
+        self.run_cli("alice", "verify", "--once")
+        required = json.loads(self.run_cli("alice", "ledger", "--recent", "5", "--require-verified", "--compact"))
+        ordinary = json.loads(self.run_cli("alice", "ledger", "--recent", "5", "--compact"))
+        self.assertEqual({key: value for key, value in required.items() if key != "verified_generation"}, ordinary)
+        self.assertTrue(all(row["to"]["bob"] == "read" for row in required["chats"][0]["rows"]))
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_rejected_row_deletion_replays_unreadable_history(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "first page")
+        cid = a2a.chat_events()[0]["correlation_id"]
+        rejected = self.ls._append({"type": "chat.message", "stream": a2a.STREAM, "room": a2a.ROOM_CHAT,
+                                    "correlation_id": cid, "from_agent": "mallory", "body": "rejected"})
+        self.run_cli("alice", "reply", cid, "after rejected")
+        self.run_cli("alice", "verify", "--once")
+        index = a2a._VerifiedIndex()
+        with index.db:
+            index.db.execute("DELETE FROM source_events WHERE position = 1")
+        index.close()
+        self.run_cli("bob", "reply", cid, "after repair")
+        self.run_cli("alice", "verify", "--once")
+        required = json.loads(self.run_cli("alice", "ledger", "--recent", "5", "--require-verified", "--compact"))
+        ordinary = json.loads(self.run_cli("alice", "ledger", "--recent", "5", "--compact"))
+        self.assertEqual({key: value for key, value in required.items() if key != "verified_generation"}, ordinary)
+        self.assertEqual([warning["id"] for warning in required["chats"][0]["unreadable"]], [rejected["id"]])
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_causal_scope_lookup_stays_indexed_at_scale(self):
+        index = a2a._VerifiedIndex()
+        with index.db:
+            index.db.executemany(
+                "INSERT INTO chat_scopes (chat_id, sealed_by, scope_key, event_id, position) VALUES (?, ?, ?, ?, ?)",
+                [("chat-scale", None, f"key-{position}", f"event-{position}", position) for position in range(10000)])
+            plan = index.db.execute(
+                "EXPLAIN QUERY PLAN SELECT 1 FROM chat_scopes WHERE chat_id = 'chat-scale' AND scope_key = 'key-9999' LIMIT 1").fetchall()
+            program = index.db.execute(
+                "EXPLAIN SELECT 1 FROM chat_scopes WHERE chat_id = 'chat-scale' AND scope_key = 'key-9999' LIMIT 1").fetchall()
+            self.assertIn("chat_causal_lookup", " ".join(row[-1] for row in plan))
+            self.assertLess(len(program), 100)
+        index.close()
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_missing_projection_guard_replays(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "first page")
+        self.run_cli("alice", "verify", "--once")
+        index = a2a._VerifiedIndex()
+        with index.db:
+            index.db.execute("DELETE FROM projection_guard WHERE id = 1")
+        index.close()
+        self.assertFalse(json.loads(self.run_cli("alice", "verify", "--status"))["ready"])
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as failure:
+            self.run_cli("alice", "ledger", "--recent", "5", "--require-verified", "--compact")
+        self.assertEqual(failure.exception.code, 75)
+        self.assertTrue(json.loads(self.run_cli("alice", "verify", "--once"))["ready"])
+        required = json.loads(self.run_cli("alice", "ledger", "--recent", "5", "--require-verified", "--compact"))
+        ordinary = json.loads(self.run_cli("alice", "ledger", "--recent", "5", "--compact"))
+        self.assertEqual({key: value for key, value in required.items() if key != "verified_generation"}, ordinary)
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_interrupted_guard_reset_stays_unready(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "first page")
+        self.run_cli("alice", "verify", "--once")
+        index = a2a._VerifiedIndex()
+        with index.db:
+            index.db.execute("DELETE FROM projection_guard WHERE id = 1")
+            index.db.execute("DELETE FROM chat_events WHERE position = 2")
+        index.close()
+        index = a2a._VerifiedIndex()
+        index.close()
+        with mock.patch.object(a2a, "_indexed_hydrate", side_effect=KeyboardInterrupt):
+            with self.assertRaises(SystemExit) as failure:
+                self.run_cli("alice", "verify", "--once")
+        self.assertEqual(failure.exception.code, 130)
+        self.assertFalse(json.loads(self.run_cli("alice", "verify", "--status"))["ready"])
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as failure:
+            self.run_cli("alice", "ledger", "--recent", "5", "--require-verified", "--compact")
+        self.assertEqual(failure.exception.code, 75)
+        self.assertTrue(json.loads(self.run_cli("alice", "verify", "--once"))["ready"])
+        required = json.loads(self.run_cli("alice", "ledger", "--recent", "5", "--require-verified", "--compact"))
+        ordinary = json.loads(self.run_cli("alice", "ledger", "--recent", "5", "--compact"))
+        self.assertEqual({key: value for key, value in required.items() if key != "verified_generation"}, ordinary)
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_append_receipt_keeps_its_outer_chat_boundary(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "first page")
+        cid = a2a.chat_events()[0]["correlation_id"]
+        self.run_cli("alice", "reply", cid, "boundary target")
+        message = next(event for event in self.ls.events if event["type"] == "chat.message")
+        with self.as_agent("bob"):
+            a2a.ack(message, status="applied")
+        receipt = self.ls.events[-1]
+        receipt["correlation_id"] = "chat-unrelated"
+        self.ls.events[:] = [event for event in self.ls.events if event not in (message, receipt)]
+        self.ls._append({key: value for key, value in receipt.items() if key not in ("id", "seq", "created_at")})
+        self.run_cli("alice", "verify", "--once")
+        self.ls._append({key: value for key, value in message.items() if key not in ("id", "seq", "created_at")})
+        self.run_cli("alice", "verify", "--once")
+        required = json.loads(self.run_cli("alice", "ledger", "--recent", "5", "--require-verified", "--compact"))
+        self.assertEqual(required["chats"][0]["rows"][-1]["to"]["bob"], "sent")
+        ordinary = json.loads(self.run_cli("alice", "ledger", "--recent", "5", "--compact"))
+        self.assertEqual({key: value for key, value in required.items() if key != "verified_generation"}, ordinary)
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_interrupted_append_keeps_the_previous_cut(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "first page")
+        self.run_cli("alice", "verify", "--once")
+        self.run_cli("bob", "reply", a2a.chat_events()[0]["correlation_id"], "second page")
+        with mock.patch.object(a2a, "_build_checkpoint", side_effect=a2a.LogstreamError("interrupted append")):
+            with self.assertRaises(SystemExit):
+                self.run_cli("alice", "verify", "--once")
+        page = json.loads(self.run_cli("alice", "ledger", "--recent", "1", "--require-verified", "--compact"))
+        self.assertEqual(page["chats"][0]["rows"][0]["text"], "first page")
+        self.run_cli("alice", "verify", "--once")
+        required = json.loads(self.run_cli("alice", "ledger", "--recent", "2", "--require-verified", "--compact"))
+        ordinary = json.loads(self.run_cli("alice", "ledger", "--recent", "2", "--compact"))
+        self.assertEqual({key: value for key, value in required.items() if key != "verified_generation"}, ordinary)
+        self.assertEqual(required["chats"][0]["rows"][-1]["text"], "second page")
 
     @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
     def test_follow_does_not_replay_existing_events_while_idle(self):
@@ -11063,10 +12072,375 @@ class VerifiedLifecycleTest(A2ACase):
         self.assertEqual(len(output.getvalue().splitlines()), 1)
 
     @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_follow_revalidates_fresh_proofs_after_three_idle_waits(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "first page")
+        self.run_cli("alice", "verify", "--once")
+        self.run_cli("bob", "reply", a2a.chat_events()[0]["correlation_id"], "second page")
+        original_ledger = a2a._indexed_ledger
+        edited = False
+
+        def edit_after_publication(*args, **kwargs):
+            nonlocal edited
+            result = original_ledger(*args, **kwargs)
+            if not edited:
+                next(event for event in self.ls.events if event["room"] == a2a.ROOM_CHAT)["status"] = "edited after publication"
+                edited = True
+            return result
+
+        calls = 0
+
+        def idle(timeout_ms, **filters):
+            nonlocal calls
+            calls += 1
+            if calls >= 4:
+                raise KeyboardInterrupt
+            return []
+
+        args = mock.Mock(status=False, once=False, follow=True)
+        with mock.patch.object(a2a, "_indexed_ledger", side_effect=edit_after_publication), \
+                mock.patch.object(a2a, "wait_events", side_effect=idle), \
+                mock.patch.object(a2a.time, "sleep", return_value=None), \
+                redirect_stdout(io.StringIO()), self.assertRaises(KeyboardInterrupt):
+            a2a.cmd_verify(args)
+        self.assertTrue(edited)
+        self.assertTrue(json.loads(self.run_cli("alice", "verify", "--status"))["ready"])
+        self.assertIn("second page", self.run_cli("alice", "ledger", "--recent", "2", "--require-verified", "--compact"))
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_room_tip_retries_instead_of_paging_history(self):
+        self.online("alice", "bob")
+        original = a2a._rpc
+        calls = 0
+
+        def racing(tool, args, timeout=30.0):
+            nonlocal calls
+            if args.get("room") == a2a.ROOM_PRESENCE and args.get("limit") == 1 and "since_event_id" not in args:
+                calls += 1
+                if calls == 1:
+                    self.presence("carol")
+                result = original(tool, args, timeout)
+                if calls == 1:
+                    self.presence("dave")
+                return result
+            return original(tool, args, timeout)
+
+        with mock.patch.object(a2a, "_rpc", side_effect=racing), \
+                mock.patch.object(a2a, "_paged_events", side_effect=AssertionError("paged full history")):
+            self.assertEqual(a2a._room_tip(a2a.ROOM_PRESENCE), self.ls.events[-1]["id"])
+        self.assertEqual(calls, 2)
+
+        calls = 0
+
+        def always_advancing(tool, args, timeout=30.0):
+            nonlocal calls
+            if args.get("room") == a2a.ROOM_PRESENCE and args.get("limit") == 1 and "since_event_id" not in args:
+                calls += 1
+                result = original(tool, args, timeout)
+                self.presence(f"agent-{calls}")
+                return result
+            return original(tool, args, timeout)
+
+        with mock.patch.object(a2a, "_rpc", side_effect=always_advancing), \
+                mock.patch.object(a2a, "_paged_events", side_effect=AssertionError("paged full history")), \
+                self.assertRaises(a2a.LogstreamError):
+            a2a._room_tip(a2a.ROOM_PRESENCE)
+        self.assertEqual(calls, 3)
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_unready_follow_waits_for_chat_without_sleeping(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "first page")
+        original = a2a._advance_verified_projection
+        advances = 0
+        waits = 0
+
+        def unready_once():
+            nonlocal advances
+            advances += 1
+            status = original()
+            return dict(status, ready=False) if advances == 1 else status
+
+        def chat_wake(timeout_ms, **filters):
+            nonlocal waits
+            waits += 1
+            if waits == 1:
+                self.assertGreaterEqual(timeout_ms, 1)
+                self.assertLessEqual(timeout_ms, 1000)
+                self.assertEqual(advances, 1)
+                self.append_chat("bob", "chat.message", a2a.chat_events()[0]["correlation_id"], body="second page")
+                return [{"id": self.ls.events[-1]["id"], "room": a2a.ROOM_CHAT}]
+            raise KeyboardInterrupt
+
+        with mock.patch.object(a2a, "_advance_verified_projection", side_effect=unready_once), \
+                mock.patch.object(a2a, "wait_events", side_effect=chat_wake), \
+                mock.patch.object(a2a.time, "sleep", return_value=None) as slept, \
+                redirect_stdout(io.StringIO()), self.assertRaises(KeyboardInterrupt):
+            a2a.cmd_verify(mock.Mock(status=False, once=False, follow=True))
+        self.assertEqual(advances, 2)
+        self.assertEqual(slept.call_count, 0)
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_first_unready_after_chat_retries_immediately(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "first page")
+        original = a2a._advance_verified_projection
+        advances = 0
+        waits = 0
+
+        def advancing():
+            nonlocal advances
+            advances += 1
+            return dict(original(), ready=advances != 2)
+
+        def wake(timeout_ms, **filters):
+            nonlocal waits
+            waits += 1
+            if waits == 1:
+                self.append_chat("bob", "chat.message", a2a.chat_events()[0]["correlation_id"], body="second page")
+                return [{"id": self.ls.events[-1]["id"], "room": a2a.ROOM_CHAT}]
+            self.assertEqual(advances, 3)
+            raise KeyboardInterrupt
+
+        with mock.patch.object(a2a, "_advance_verified_projection", side_effect=advancing), \
+                mock.patch.object(a2a, "wait_events", side_effect=wake), \
+                mock.patch.object(a2a.time, "sleep", return_value=None) as slept, \
+                redirect_stdout(io.StringIO()), self.assertRaises(KeyboardInterrupt):
+            a2a.cmd_verify(mock.Mock(status=False, once=False, follow=True))
+        self.assertEqual(advances, 3)
+        self.assertEqual(waits, 2)
+        self.assertEqual(slept.call_count, 0)
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_second_unready_after_chat_uses_recovery_deadline(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "first page")
+        original = a2a._advance_verified_projection
+        advances = 0
+        waits = 0
+        clock = [0.0]
+
+        def advancing():
+            nonlocal advances
+            advances += 1
+            return dict(original(), ready=advances not in (2, 3))
+
+        def wake(timeout_ms, **filters):
+            nonlocal waits
+            waits += 1
+            if waits == 1:
+                self.append_chat("bob", "chat.message", a2a.chat_events()[0]["correlation_id"], body="second page")
+                return [{"id": self.ls.events[-1]["id"], "room": a2a.ROOM_CHAT}]
+            if waits == 2:
+                self.assertEqual(advances, 3)
+                self.assertGreaterEqual(timeout_ms, 1)
+                self.assertLessEqual(timeout_ms, 1000)
+                clock[0] += timeout_ms / 1000
+                return []
+            self.assertEqual(advances, 4)
+            raise KeyboardInterrupt
+
+        with mock.patch.object(a2a, "_advance_verified_projection", side_effect=advancing), \
+                mock.patch.object(a2a, "wait_events", side_effect=wake), \
+                mock.patch.object(a2a.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(a2a.time, "sleep", return_value=None) as slept, \
+                redirect_stdout(io.StringIO()), self.assertRaises(KeyboardInterrupt):
+            a2a.cmd_verify(mock.Mock(status=False, once=False, follow=True))
+        self.assertEqual(advances, 4)
+        self.assertEqual(waits, 3)
+        self.assertEqual(slept.call_count, 0)
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_non_chat_at_recovery_deadline_does_not_retry_immediately(self):
+        self.online("alice")
+        for room in (a2a.ROOM_PRESENCE, a2a.ROOM_KEYS):
+            with self.subTest(room=room):
+                advances = []
+                waits = 0
+                clock = [0.0]
+
+                def unready():
+                    advances.append(clock[0])
+                    return {"ready": False, "epoch": {}}
+
+                def arrival(timeout_ms, **filters):
+                    nonlocal waits
+                    waits += 1
+                    if waits <= 4:
+                        self.assertEqual(timeout_ms, 1000)
+                        clock[0] += timeout_ms / 1000
+                        return [{"id": f"{room}-{waits}", "room": room}]
+                    raise KeyboardInterrupt
+
+                with mock.patch.object(a2a, "_advance_verified_projection", side_effect=unready), \
+                        mock.patch.object(a2a, "wait_events", side_effect=arrival), \
+                        mock.patch.object(a2a.time, "monotonic", side_effect=lambda: clock[0]), \
+                        mock.patch.object(a2a.time, "sleep", return_value=None) as slept, \
+                        redirect_stdout(io.StringIO()), self.assertRaises(KeyboardInterrupt):
+                    a2a.cmd_verify(mock.Mock(status=False, once=False, follow=True))
+                self.assertEqual(advances, [0.0, 1.0, 2.0, 3.0, 4.0])
+                self.assertEqual(waits, 5)
+                self.assertEqual(slept.call_count, 0)
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_follow_bounds_repeated_unready_passes_with_event_waits(self):
+        self.online("alice")
+        advances = 0
+        waits = 0
+        clock = [0.0]
+
+        def unready():
+            nonlocal advances
+            advances += 1
+            return {"ready": False, "epoch": {}}
+
+        def idle(timeout_ms, **filters):
+            nonlocal waits
+            waits += 1
+            if waits <= 10:
+                self.assertEqual(timeout_ms, 1000)
+                self.assertEqual(advances, waits)
+                clock[0] += 1.0
+                return []
+            raise KeyboardInterrupt
+
+        with mock.patch.object(a2a, "_advance_verified_projection", side_effect=unready), \
+                mock.patch.object(a2a, "wait_events", side_effect=idle), \
+                mock.patch.object(a2a.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(a2a.time, "sleep", return_value=None) as slept, \
+                redirect_stdout(io.StringIO()), self.assertRaises(KeyboardInterrupt):
+            a2a.cmd_verify(mock.Mock(status=False, once=False, follow=True))
+        self.assertEqual(advances, 11)
+        self.assertEqual(waits, 11)
+        self.assertEqual(slept.call_count, 0)
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_follow_recovers_from_repeated_tip_races(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "first page")
+        self.run_cli("alice", "verify", "--once")
+        original = a2a._rpc
+        races = 0
+        waits = 0
+        clock = [0.0]
+
+        def racing(tool, args, timeout=30.0):
+            nonlocal races
+            if args.get("room") == a2a.ROOM_PRESENCE and args.get("order") == "desc" and args.get("limit") == 1 and races < 3:
+                races += 1
+                result = original(tool, args, timeout)
+                self.presence(f"agent-{races}")
+                return result
+            return original(tool, args, timeout)
+
+        def idle(timeout_ms, **filters):
+            nonlocal waits
+            waits += 1
+            if waits == 1:
+                self.assertGreaterEqual(timeout_ms, 1)
+                self.assertLessEqual(timeout_ms, 1000)
+                self.assertEqual(races, 3)
+                clock[0] += timeout_ms / 1000
+                return []
+            raise KeyboardInterrupt
+
+        output = io.StringIO()
+        with mock.patch.object(a2a, "_rpc", side_effect=racing), \
+                mock.patch.object(a2a, "wait_events", side_effect=idle), \
+                mock.patch.object(a2a.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(a2a.time, "sleep", return_value=None) as slept, \
+                redirect_stdout(output), self.assertRaises(KeyboardInterrupt):
+            a2a.cmd_verify(mock.Mock(status=False, once=False, follow=True))
+        self.assertTrue(json.loads(output.getvalue().splitlines()[-1])["ready"])
+        self.assertEqual(slept.call_count, 0)
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_follow_paces_sustained_presence_races_and_recovers(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "first page")
+        self.run_cli("alice", "verify", "--once")
+        original_rpc = a2a._rpc
+        original_advance = a2a._advance_verified_projection
+        races = 0
+        advances = 0
+        waits = 0
+        clock = [0.0]
+
+        def racing(tool, args, timeout=30.0):
+            nonlocal races
+            if args.get("room") == a2a.ROOM_PRESENCE and args.get("order") == "desc" and args.get("limit") == 1 and races < 30:
+                races += 1
+                result = original_rpc(tool, args, timeout)
+                self.presence(f"agent-{races}")
+                return result
+            return original_rpc(tool, args, timeout)
+
+        def advancing():
+            nonlocal advances
+            advances += 1
+            return original_advance()
+
+        def presence_wake(timeout_ms, **filters):
+            nonlocal waits
+            if advances == 11:
+                raise KeyboardInterrupt
+            waits += 1
+            self.assertLessEqual(timeout_ms, 1000, (advances, races, waits))
+            clock[0] += 0.1
+            return [self.ls.events[-1]]
+
+        output = io.StringIO()
+        with mock.patch.object(a2a, "_rpc", side_effect=racing), \
+                mock.patch.object(a2a, "_advance_verified_projection", side_effect=advancing), \
+                mock.patch.object(a2a, "wait_events", side_effect=presence_wake), \
+                mock.patch.object(a2a.time, "monotonic", side_effect=lambda: clock[0]), \
+                mock.patch.object(a2a.time, "sleep", return_value=None) as slept, \
+                redirect_stdout(output), self.assertRaises(KeyboardInterrupt):
+            a2a.cmd_verify(mock.Mock(status=False, once=False, follow=True))
+        self.assertEqual(races, 30)
+        self.assertEqual(advances, 11)
+        self.assertGreaterEqual(waits, 40)
+        self.assertGreaterEqual(clock[0], 10.0)
+        self.assertTrue(json.loads(output.getvalue().splitlines()[-1])["ready"])
+        self.assertEqual(slept.call_count, 0)
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
+    def test_follow_coalesces_presence_but_not_chat(self):
+        self.online("alice", "bob")
+        self.run_cli("alice", "chat", "bob", "first page")
+        original = a2a._advance_verified_projection
+        advances = 0
+
+        def counted():
+            nonlocal advances
+            advances += 1
+            return original()
+
+        calls = 0
+
+        def wake(timeout_ms, **filters):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                self.presence("carol")
+                return [{"id": "presence-wake", "room": a2a.ROOM_PRESENCE}]
+            if calls == 2:
+                self.append_chat("bob", "chat.message", a2a.chat_events()[0]["correlation_id"], body="second page")
+                return [{"id": "chat-wake", "room": a2a.ROOM_CHAT}]
+            raise KeyboardInterrupt
+
+        args = mock.Mock(status=False, once=False, follow=True)
+        with mock.patch.object(a2a, "_advance_verified_projection", side_effect=counted), \
+                mock.patch.object(a2a, "wait_events", side_effect=wake), \
+                redirect_stdout(io.StringIO()), self.assertRaises(KeyboardInterrupt):
+            a2a.cmd_verify(args)
+        self.assertEqual(advances, 2)
+        self.assertIn("second page", self.run_cli("alice", "ledger", "--recent", "2", "--require-verified", "--compact"))
+
+    @mock.patch.dict(os.environ, {"A2A_VERIFIED_INDEX": "1"})
     def test_follow_rebuilds_an_empty_reset_after_cursor_refusal(self):
         self.online("alice", "bob")
         self.run_cli("alice", "chat", "bob", "before reset")
-        original = a2a.wait_events
         calls = 0
 
         def reset_then_idle(timeout_ms, **filters):
@@ -11075,9 +12449,11 @@ class VerifiedLifecycleTest(A2ACase):
             if calls == 1:
                 self.ls.events.clear()
                 raise a2a.LogstreamError("since_event_id 'missing' not found")
+            if calls == 2:
+                return []
             if calls == 3:
-                raise KeyboardInterrupt
-            return original(timeout_ms, **filters)
+                return [{"id": "recovery-chat", "room": a2a.ROOM_CHAT}]
+            raise KeyboardInterrupt
 
         args = mock.Mock(status=False, once=False, follow=True)
         output = io.StringIO()
@@ -11235,7 +12611,7 @@ class Presentation(unittest.TestCase):
             env = {"PATH": os.defpath, "HOME": root, "A2A_STATE_DIR": root + "/state", "A2A_MCP_URL": "http://127.0.0.1:1/mcp"}
             result = subprocess.run([sys.executable, a2a.__file__, "--version"], env=env, capture_output=True, text=True, timeout=5)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(result.stdout, "a2a 0.2.11\n")
+            self.assertEqual(result.stdout, "a2a 0.2.12\n")
             self.assertEqual(result.stderr, "")
             self.assertEqual(list(Path(root).iterdir()), [])
 
